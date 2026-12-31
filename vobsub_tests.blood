@@ -1,0 +1,650 @@
+/// Unit tests for DVD VobSub `.idx` text index, MPEG-2 PS / PES Private Stream 1
+/// demuxing, DVD SPU `DCSQ` control sequence tables, 2-bit interlaced RLE codecs,
+/// BT.601 color conversion, and `VobSubWriter` round-trips — including exact test
+/// vectors ported from upstream `emk/subtitles-rs` (`vobsub 0.2.3`).
+namespace vobsub_pgs
+
+// ---------------------------------------------------------------------------
+// 1. Format Magic Probing & Color Math
+// ---------------------------------------------------------------------------
+
+test "probe_magic_bytes" {
+    let idx_bytes: Vec<u8> = std.bytes.of_str("# VobSub index file, v7 (do not modify this line!)\n")
+    let sub_bytes: [u8; 4] = [0x00u8, 0x00u8, 0x01u8, 0xBAu8]
+    let pgs_bytes: [u8; 13] = [
+        0x50u8, 0x47u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x16u8, 0x00u8, 0x00u8,
+    ]
+    assert is_idx_bytes(idx_bytes.view_of())
+    assert !is_sub_bytes(idx_bytes.view_of())
+    assert !is_pgs_bytes(idx_bytes.view_of())
+
+    assert is_sub_bytes(sub_bytes)
+    assert !is_idx_bytes(sub_bytes)
+    assert !is_pgs_bytes(sub_bytes)
+
+    assert is_pgs_bytes(pgs_bytes)
+    assert !is_idx_bytes(pgs_bytes)
+    assert !is_sub_bytes(pgs_bytes)
+    assert !is_pgs_bytes([0x50u8, 0x47u8, 0x00u8])
+}
+
+test "color_bt601_and_bt709_conversions" {
+    // Pure black (Y=16, Cb=128, Cr=128) -> (0, 0, 0) in both BT.601 and BT.709
+    let black: YCbCr = YCbCr { y: 16u8, cb: 128u8, cr: 128u8 }
+    assert ycbcr_bt601_to_rgb(black) == Rgb.new(0u8, 0u8, 0u8)
+    assert ycbcr_bt709_to_rgb(black) == Rgb.new(0u8, 0u8, 0u8)
+
+    // Pure white (Y=235, Cb=128, Cr=128) -> (255, 255, 255) in both
+    let white: YCbCr = YCbCr { y: 235u8, cb: 128u8, cr: 128u8 }
+    assert ycbcr_bt601_to_rgb(white) == Rgb.new(255u8, 255u8, 255u8)
+    assert ycbcr_bt709_to_rgb(white) == Rgb.new(255u8, 255u8, 255u8)
+
+    // Round-trip palette RGB -> YCbCr BT.601 -> RGB within +/- 2 LSB rounding tolerance
+    let pal: [Rgb; 16] = default_vobsub_palette()
+    let ycc_pal: [YCbCr; 16] = palette_rgb_to_ycbcr(pal)
+    let rt_pal: [Rgb; 16] = palette_ycbcr_to_rgb(ycc_pal)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let dr: i32 = pal[i].r.to_i32() - rt_pal[i].r.to_i32()
+        let dg: i32 = pal[i].g.to_i32() - rt_pal[i].g.to_i32()
+        let db: i32 = pal[i].b.to_i32() - rt_pal[i].b.to_i32()
+        assert dr >= -3i32 && dr <= 3i32
+        assert dg >= -3i32 && dg <= 3i32
+        assert db >= -3i32 && db <= 3i32
+        i += 1u64
+    }
+
+    // Matrix auto-selection by height
+    assert ColorMatrix.for_video_height(480u16) == .Bt601
+    assert ColorMatrix.for_video_height(576u16) == .Bt601
+    assert ColorMatrix.for_video_height(720u16) == .Bt709
+    assert ColorMatrix.for_video_height(1080u16) == .Bt709
+}
+
+// ---------------------------------------------------------------------------
+// 2. `.idx` Index Parser & Writer (Upstream `example.idx` & `tiny.idx`)
+// ---------------------------------------------------------------------------
+
+test "idx_parse_upstream_example_all_directives" {
+    let sample: str =
+        "# VobSub index file, v7 (do not modify this line!)\n"
+    let s: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.push_str(sample)
+    s.push_str("size: 1920x1080\n")
+    s.push_str("org: 12, -8\n")
+    s.push_str("scale: 100%, 95%\n")
+    s.push_str("alpha: 80%\n")
+    s.push_str("smooth: OLD\n")
+    s.push_str("fadein/out: 50, 75\n")
+    s.push_str("align: ON at CENTER BOTTOM\n")
+    s.push_str("time offset: 250\n")
+    s.push_str("forced subs: ON\n")
+    s.push_str("palette: 000000, f0f0f0, cccccc, 999999, 3333fa, 1111bb, fa3333, bb1111, 33fa33, 11bb11, fafa33, bbbb11, fa33fa, bb11bb, 33fafa, 11bbbb\n")
+    s.push_str("custom colors: ON, tridx: 1001, colors: 000000, 444444, 888888, cccccc\n")
+    s.push_str("langidx: 1\n")
+    s.push_str("id: de, index: 0\n")
+    s.push_str("alt: German\n")
+    s.push_str("timestamp: 00:00:49:466, filepos: 000000000\n")
+    s.push_str("delay: +00:00:01:000\n")
+    s.push_str("timestamp: 00:00:52:636, filepos: 000001000\n")
+    s.push_str("id: en, index: 1\r\n")
+    s.push_str("timestamp: 00:01:00:000, filepos: 000002800\r\n")
+
+    let data: [u8] = s.view_of()
+    let idx: IdxIndex = parse_idx(data)?
+    assert idx.header.size_width == 1920u16
+    assert idx.header.size_height == 1080u16
+    assert idx.header.org_x == 12i32
+    assert idx.header.org_y == -8i32
+    assert idx.header.scale_x == 100u16
+    assert idx.header.scale_y == 95u16
+    assert idx.header.alpha_percent == 80u16
+    assert idx.header.smoothing == .Old
+    assert idx.header.fade_in_ms == 50u32
+    assert idx.header.fade_out_ms == 75u32
+    assert idx.header.align.enabled
+    assert idx.header.align.horiz == .Center
+    assert idx.header.align.vert == .Bottom
+    assert idx.header.time_offset_ms == 250i64
+    assert idx.header.forced_subs
+    assert idx.header.has_palette
+    assert idx.header.palette[0u64] == Rgb.new(0x00u8, 0x00u8, 0x00u8)
+    assert idx.header.palette[1u64] == Rgb.new(0xF0u8, 0xF0u8, 0xF0u8)
+    assert idx.header.palette[15u64] == Rgb.new(0x11u8, 0xBBu8, 0xBBu8)
+    assert idx.header.custom_colors.enabled
+    assert idx.header.custom_colors.tridx == [true, false, false, true]
+    assert idx.header.custom_colors.colors[1u64] == Rgb.new(0x44u8, 0x44u8, 0x44u8)
+    assert idx.header.lang_idx == 1u16
+
+    assert idx.tracks.len() == 2u64
+    assert idx.tracks[0u64].lang == "de"
+    assert idx.tracks[0u64].index == 0u16
+    assert idx.tracks[0u64].alt == .Some("German")
+    assert idx.tracks[0u64].entries.len() == 2u64
+    assert idx.tracks[0u64].entries[0u64].raw_timestamp_ms == 49_466i64
+    assert idx.tracks[0u64].entries[0u64].timestamp_ms == 49_716i64
+    assert idx.tracks[0u64].entries[0u64].filepos == 0x0u64
+    assert idx.tracks[0u64].entries[1u64].raw_timestamp_ms == 52_636i64
+    assert idx.tracks[0u64].entries[1u64].timestamp_ms == 53_886i64
+    assert idx.tracks[0u64].entries[1u64].filepos == 0x1000u64
+
+    assert idx.tracks[1u64].lang == "en"
+    assert idx.tracks[1u64].index == 1u16
+    assert idx.tracks[1u64].entries.len() == 1u64
+    // Delay resets on new track; global time offset (+250) still applies.
+    assert idx.tracks[1u64].entries[0u64].timestamp_ms == 60_250i64
+    assert idx.tracks[1u64].entries[0u64].filepos == 0x2800u64
+
+    // Streaming zero-alloc iterator matches owned index entries identically.
+    let it: IdxEntryIter = IdxEntryIter.new(data)
+    let .Some(e0) = it.next()? else { assert false }
+    let .Some(e1) = it.next()? else { assert false }
+    let .Some(e2) = it.next()? else { assert false }
+    assert it.next()? is .None
+    assert e0.timestamp_ms == 49_716i64 && e0.lang_equals([0x64u8, 0x65u8])
+    assert e1.timestamp_ms == 53_886i64 && e1.filepos == 0x1000u64
+    assert e2.timestamp_ms == 60_250i64 && e2.track_index == 1u16 && e2.lang_equals([0x65u8, 0x6Eu8])
+}
+
+test "idx_writer_round_trip_and_errors" {
+    let hdr: IdxHeader = IdxHeader.default_val()
+    hdr.size_width = 1280u16
+    hdr.size_height = 720u16
+    hdr.smoothing = .On
+    hdr.fade_in_ms = 25u32
+    hdr.fade_out_ms = 40u32
+    hdr.forced_subs = true
+    hdr.has_palette = true
+    hdr.custom_colors.enabled = true
+    hdr.custom_colors.tridx = [true, false, true, false]
+    hdr.custom_colors.colors[2u64] = Rgb.new(0x12u8, 0x34u8, 0xABu8)
+
+    let w: IdxWriter = IdxWriter.new(hdr)
+    w.begin_track("pt", 0u16, .Some("Portuguese"))
+    w.add_entry(1_234i64, 0x000000000u64)
+    w.write_delay(-200i64)
+    w.add_entry(5_000i64, 0x000000800u64)
+    let text: str = w.finish_str()?
+
+    let parsed: IdxIndex = parse_idx_str(text)?
+    assert parsed.header.size_width == 1280u16
+    assert parsed.header.size_height == 720u16
+    assert parsed.header.smoothing == .On
+    assert parsed.header.forced_subs
+    assert parsed.header.custom_colors.colors[2u64] == Rgb.new(0x12u8, 0x34u8, 0xABu8)
+    assert parsed.tracks.len() == 1u64
+    assert parsed.tracks[0u64].entries.len() == 2u64
+    assert parsed.tracks[0u64].entries[0u64].timestamp_ms == 1_234i64
+    assert parsed.tracks[0u64].entries[1u64].timestamp_ms == 4_800i64
+    assert parsed.tracks[0u64].entries[1u64].filepos == 0x800u64
+
+    // Missing palette must fail with MissingPalette.
+    let no_pal: Vec<u8> = std.bytes.of_str("size: 720x480\nid: en, index: 0\n")
+    let r: Result<IdxIndex, SubtitleError> = try parse_idx(no_pal.view_of())
+    assert r == .Err(.MissingPalette)
+}
+
+// ---------------------------------------------------------------------------
+// 3. MPEG-2 Program Stream & PES Private Stream 1 (Upstream Vectors)
+// ---------------------------------------------------------------------------
+
+test "mpeg_ps_upstream_clock_and_pes_vectors" {
+    // Upstream `mpeg2/clock.rs`: SCR bytes `0x44, 0x02, 0xc4, 0x82, 0x04, 0xa9`
+    // inside a full 14-byte PS Pack Header + upstream `mpeg2/pes.rs` packet:
+    // `00 00 01 bd 00 10 81 80 05 21 00 ab e9 c1 20 00 00 00 00 00 00 00`
+    let pack_and_pes: [u8; 36] = [
+        // PS Pack Header (14 bytes)
+        0x00u8, 0x00u8, 0x01u8, 0xBAu8,
+        0x44u8, 0x02u8, 0xC4u8, 0x82u8, 0x04u8, 0xA9u8,
+        0x01u8, 0x89u8, 0xC3u8, 0xF8u8,
+        // PES Private Stream 1 (22 bytes, pes_len = 0x0010 = 16)
+        0x00u8, 0x00u8, 0x01u8, 0xBDu8, 0x00u8, 0x10u8,
+        0x81u8, 0x80u8, 0x05u8,
+        0x21u8, 0x00u8, 0xABu8, 0xE9u8, 0xC1u8,
+        0x20u8,
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
+    ]
+
+    let it: PsPesIter = PsPesIter.new(pack_and_pes)
+    let .Some(pkt) = it.next()? else { assert false }
+    assert it.next()? is .None
+
+    // Verify exact SCR base & extension from upstream `clock.rs` test vector.
+    assert pkt.pack.scr.base_90k == 0b000_000000001011000_001000001000000u64
+    assert pkt.pack.scr.ext_27m == 0b001010100u16
+    assert pkt.pack.stuffing_len == 0u8
+    // Verify exact PES PTS = 2815200 from upstream `pes.rs` test vector.
+    assert pkt.original
+    assert !pkt.copyright
+    assert pkt.pts_90k == .Some(2_815_200u64)
+    assert pkt.dts_90k is .None
+    assert pkt.substream_id == 0x20u8
+    let payload: [u8] = pkt.payload(pack_and_pes)
+    assert payload.len() == 7u64
+    assert payload[0u64] == 0x11u8 && payload[6u64] == 0x77u8
+}
+
+test "mpeg_ps_padding_system_header_and_pts_dts" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Leading junk before first PS pack
+    b.push_bytes([0xFFu8, 0xAAu8, 0x55u8])
+    // Pack with 1 stuffing byte + System Header (0xBB) + PES with BOTH PTS and DTS
+    write_ps_pack_header(mut b, MpegClock.from_90k(90_000u64), 25200u32)
+    // System header (6 + 6 = 12 bytes)
+    b.push_bytes([0x00u8, 0x00u8, 0x01u8, 0xBBu8, 0x00u8, 0x06u8, 0x80u8, 0x00u8, 0x01u8, 0x04u8, 0xE1u8, 0x7Fu8])
+    // PES with PTS+DTS (`pts_dts_flags = 0b11`, `hdr_data_len = 10`)
+    b.push_bytes([0x00u8, 0x00u8, 0x01u8, 0xBDu8, 0x00u8, 0x11u8, 0x80u8, 0xC0u8, 0x0Au8])
+    write_pes_clock_33(mut b, 180_000u64, 0b0011u8)
+    write_pes_clock_33(mut b, 179_100u64, 0b0001u8)
+    b.push_byte(0x21u8)
+    b.push_bytes([0xDEu8, 0xADu8, 0xBEu8])
+    // Followed by Padding Stream (0xBE) + second pack
+    b.push_bytes([0x00u8, 0x00u8, 0x01u8, 0xBEu8, 0x00u8, 0x04u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+    write_ps_pes_spu_pack(mut b, MpegClock.from_90k(270_000u64), .None, 0x21u8, [0xEFu8], false)?
+
+    let data: [u8] = b.view_of()
+    let it: PsPesIter = PsPesIter.new(data)
+    let .Some(p0) = it.next()? else { assert false }
+    let .Some(p1) = it.next()? else { assert false }
+    assert it.next()? is .None
+
+    assert p0.pts_90k == .Some(180_000u64)
+    assert p0.dts_90k == .Some(179_100u64)
+    assert p0.substream_id == 0x21u8
+    assert p0.payload(data).len() == 3u64
+    assert p1.pts_90k is .None
+    assert p1.payload(data)[0u64] == 0xEFu8
+}
+
+// ---------------------------------------------------------------------------
+// 4. DVD SPU `DCSQ` Control Sequences (Upstream Vectors + CHG_COLCON + Cycles)
+// ---------------------------------------------------------------------------
+
+test "spu_parse_upstream_dcsq_vectors_and_chg_colcon" {
+    // Build a synthetic SPU embedding upstream `sub.rs` exact DCSQ input_1 + input_2
+    // plus a `CHG_COLCON` (0x07) command and `FSTA_DSP` (0x00).
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Placeholder header (4B) + 8 bytes dummy RLE (offsets 4..12)
+    let dcsq0_off: u16 = 12u16
+    // DCSQ0: date(2) + next(2) + FSTA(1) + STA(1) + COLOR(3) + CONTR(3) + DAREA(7) + DSPXA(5) + CHG_COLCON(1+6) + END(1) = 32B
+    let dcsq1_off: u16 = 12u16 + 32u16
+    let total_size: u16 = dcsq1_off + 6u16
+
+    b.push_u16_be(total_size)
+    b.push_u16_be(dcsq0_off)
+    b.push_bytes([0x00u8; 8])
+
+    // DCSQ 0 (offset 12)
+    b.push_u16_be(0x0000u16)
+    b.push_u16_be(dcsq1_off)
+    b.push_byte(0x00u8) // FSTA_DSP
+    b.push_byte(0x01u8) // STA_DSP
+    b.push_bytes([0x03u8, 0x03u8, 0x10u8]) // SET_COLOR [0, 3, 1, 0]
+    b.push_bytes([0x04u8, 0xFFu8, 0xF0u8]) // SET_CONTR [15, 15, 15, 0]
+    b.push_bytes([0x05u8, 0x29u8, 0xB4u8, 0xE6u8, 0x3Cu8, 0x54u8, 0x00u8]) // x1=0x29b, x2=0x4e6, y1=0x3c5, y2=0x400
+    b.push_bytes([0x06u8, 0x00u8, 0x04u8, 0x00u8, 0x08u8]) // top=4, bot=8
+    b.push_bytes([0x07u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]) // CHG_COLCON len=6
+    b.push_byte(0xFFu8) // CMD_END
+
+    // DCSQ 1 (offset 44)
+    b.push_u16_be(0x0077u16)
+    b.push_u16_be(dcsq1_off)
+    b.push_byte(0x02u8) // STP_DSP
+    b.push_byte(0xFFu8) // CMD_END
+
+    let pkt: SpuPacket = parse_spu_packet(b.view_of(), 4_446_000u64, 0x20u8, 0u64)?
+    assert pkt.forced
+    assert pkt.has_chg_colcon
+    assert pkt.dcsq_count == 2u16
+    assert pkt.start_delay == 0u16
+    assert pkt.stop_delay == .Some(0x0077u16)
+    assert pkt.palette == [0u8, 3u8, 1u8, 0u8]
+    assert pkt.alpha == [15u8, 15u8, 15u8, 0u8]
+    assert pkt.coords == Coordinates { x1: 0x29Bu16, y1: 0x3C5u16, x2: 0x4E6u16, y2: 0x400u16 }
+    assert pkt.coords.width() == 588u16
+    assert pkt.coords.height() == 60u16
+    assert pkt.top_rle_offset == 4u16
+    assert pkt.bottom_rle_offset == 8u16
+    // Exact DVD 90 kHz vs vobsub ms timing
+    assert pkt.start_pts_90k() == 4_446_000u64
+    assert pkt.stop_pts_90k() == .Some(4_446_000u64 + 119u64 * 1024u64)
+    assert pkt.start_time_vobsub_ms() == 49_400u64
+    assert pkt.stop_time_vobsub_ms() == .Some(49_400u64 + 1_190u64)
+}
+
+test "spu_rejects_dcsq_backward_cycle_and_invalid_bbox" {
+    // Backward DCSQ offset (next < current) must fail with InvalidControlOffset.
+    let bad_cycle: [u8; 22] = [
+        0x00u8, 0x16u8, 0x00u8, 0x0Cu8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x04u8, // next=4 < current=12!
+        0x01u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let r1: Result<SpuPacket, SubtitleError> = try parse_spu_packet(bad_cycle, 0u64, 0x20u8, 0u64)
+    assert r1 is .Err(SubtitleError.InvalidControlOffset { .. })
+
+    // Invalid bounding box where x2 == x1 must fail with InvalidBoundingBox.
+    let bad_box: [u8; 26] = [
+        0x00u8, 0x1Au8, 0x00u8, 0x04u8,
+        0x00u8, 0x00u8, 0x00u8, 0x04u8,
+        0x01u8,
+        0x03u8, 0x01u8, 0x23u8,
+        0x04u8, 0xFFu8, 0xF0u8,
+        0x05u8, 0x00u8, 0x50u8, 0x05u8, 0x00u8, 0x10u8, 0x05u8, // x1=5, x2=5!
+        0xFFu8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let r2: Result<SpuPacket, SubtitleError> = try parse_spu_packet(bad_box, 0u64, 0x20u8, 0u64)
+    assert r2 is .Err(SubtitleError.InvalidBoundingBox { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 5. DVD SPU 2-bit RLE (All 5 Code Lengths, Interlacing, Alignment, RGBA)
+// ---------------------------------------------------------------------------
+
+test "dvd_rle_all_code_lengths_interlacing_and_eol" {
+    // Construct a 300x4 image exercising every single DVD SPU 2-bit RLE length class:
+    // Row 0 (even): 1px(c1), 3px(c2), 4px(c3), 15px(c1), 16px(c2), 63px(c3), 64px(c1), 134px(c0 -> EOL!)
+    // Row 1 (odd):  255px(c2) + 45px(c3)
+    // Row 2 (even): alternating 1px runs forcing odd-nibble byte alignment
+    // Row 3 (odd):  300px(c1 -> EOL fill for whole scanline!)
+    let w: u16 = 300u16
+    let h: u16 = 4u16
+    let pixels: [u8; 1200] = [0u8; 1200]
+
+    // Row 0
+    pixels[0u64] = 1u8
+    let i: u64 = 1u64
+    while i < 4u64 { pixels[i] = 2u8; i += 1u64 }
+    while i < 8u64 { pixels[i] = 3u8; i += 1u64 }
+    while i < 23u64 { pixels[i] = 1u8; i += 1u64 }
+    while i < 39u64 { pixels[i] = 2u8; i += 1u64 }
+    while i < 102u64 { pixels[i] = 3u8; i += 1u64 }
+    while i < 166u64 { pixels[i] = 1u8; i += 1u64 }
+    // 166..300 stays 0 (134 px trailing run -> EOL code 0x0000!)
+
+    // Row 1
+    let x1: u64 = 0u64
+    while x1 < 255u64 { pixels[300u64 + x1] = 2u8; x1 += 1u64 }
+    while x1 < 300u64 { pixels[300u64 + x1] = 3u8; x1 += 1u64 }
+
+    // Row 2 (odd nibble count test)
+    let x2: u64 = 0u64
+    while x2 < 300u64 {
+        pixels[600u64 + x2] = ((x2 % 3u64) + 1u64).to_u8()
+        x2 += 1u64
+    }
+
+    // Row 3 (entire line c1 -> 4-nibble EOL 0x0001)
+    let x3: u64 = 0u64
+    while x3 < 300u64 { pixels[900u64 + x3] = 1u8; x3 += 1u64 }
+
+    let coords: Coordinates = Coordinates.from_rect(10u16, 20u16, w, h)?
+    let cfg: VobSubEntryConfig = VobSubEntryConfig.new(
+        90_000u64,
+        .Some(150u16),
+        false,
+        coords,
+        [1u8, 4u8, 6u8, 0u8],
+        [15u8, 12u8, 8u8, 0u8],
+    )
+    let spu_bytes: Vec<u8> = encode_spu_packet(cfg, pixels)?
+    let pkt: SpuPacket = parse_spu_packet(spu_bytes.view_of(), 90_000u64, 0x20u8, 0u64)?
+    let decoded: [u8; 1200] = [0u8; 1200]
+    let npix: u64 = decode_spu_into(pkt, spu_bytes.view_of(), mut decoded)?
+    assert npix == 1200u64
+    let k: u64 = 0u64
+    while k < 1200u64 {
+        assert decoded[k] == pixels[k]
+        k += 1u64
+    }
+
+    // Verify direct RGBA decoding matches `px = 3 - raw`, `aa = (a << 4) | a`.
+    let pal16: [Rgb; 16] = default_vobsub_palette()
+    let rgba: [u8; 4800] = [0u8; 4800]
+    let nbytes: u64 = decode_spu_rgba_into(pkt, spu_bytes.view_of(), pal16, mut rgba)?
+    assert nbytes == 4800u64
+    // Pixel 0 has raw=1 -> slot=3-1=2 -> pal[6]=0xFA3333, alpha[2]=8 -> 0x88
+    assert rgba[0u64] == 0xFAu8 && rgba[1u64] == 0x33u8 && rgba[2u64] == 0x33u8 && rgba[3u64] == 0x88u8
+    // Pixel 1 has raw=2 -> slot=3-2=1 -> pal[4]=0x3333FA, alpha[1]=12 -> 0xCC
+    assert rgba[4u64] == 0x33u8 && rgba[5u64] == 0x33u8 && rgba[6u64] == 0xFAu8 && rgba[7u64] == 0xCCu8
+    // Pixel 4 has raw=3 -> slot=3-3=0 -> pal[1]=0xF0F0F0, alpha[0]=15 -> 0xFF
+    assert rgba[16u64] == 0xF0u8 && rgba[17u64] == 0xF0u8 && rgba[18u64] == 0xF0u8 && rgba[19u64] == 0xFFu8
+    // Pixel 166 has raw=0 -> slot=3-0=3 -> pal[0]=0x000000, alpha[3]=0 -> 0x00
+    assert rgba[664u64] == 0x00u8 && rgba[667u64] == 0x00u8
+}
+
+test "dvd_rle_rejects_scanline_overflow" {
+    // 1-nibble code `0xF` = 3 pixels of color 3 on a width=2 scanline -> ScanLineTooLong
+    let row: [u8; 4] = [0u8; 4]
+    let r: Result<u64, SubtitleError> = try decode_spu_rle_scanline([0xF0u8], 0u64, 2u64, 0u16, mut row, 0u64)
+    assert r == .Err(.ScanLineTooLong { line: 0u16, x: 3u64, width: 2u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 6. `VobSubWriter` Multi-PES & 2048-Byte DVD Sector Round-Trip
+// ---------------------------------------------------------------------------
+
+test "vobsub_writer_multi_pes_2048_sector_and_missing_end_fixup" {
+    let hdr: IdxHeader = IdxHeader.default_val()
+    hdr.size_width = 720u16
+    hdr.size_height = 480u16
+    hdr.has_palette = true
+
+    let w: VobSubWriter = VobSubWriter.new(hdr, "en", 0u16, true)
+
+    // Subtitle 0: forced, explicit stop_delay, forced multi-PES split (`max_pes_payload = 40`)
+    let img0: [u8; 512] = [0u8; 512]
+    let i: u64 = 0u64
+    while i < 512u64 {
+        img0[i] = ((i * 7u64 + (i / 32u64)) & 3u64).to_u8()
+        i += 1u64
+    }
+    let cfg0: VobSubEntryConfig = VobSubEntryConfig {
+        pts_90k: 90_000u64,
+        start_delay: 0u16,
+        stop_delay: .Some(200u16),
+        forced: true,
+        coords: Coordinates.from_rect(100u16, 400u16, 32u16, 16u16)?,
+        palette: [1u8, 2u8, 3u8, 0u8],
+        alpha: [15u8, 15u8, 10u8, 0u8],
+        substream_id: 0x20u8,
+        max_pes_payload: 40u16,
+    }
+    let fp0: u64 = w.add_subtitle(cfg0, img0)?
+
+    // Subtitle 1: normal, missing stop_delay -> should resolve to next_start - 1ms (or +5000ms)
+    let img1: [u8; 128] = [1u8; 128]
+    let cfg1: VobSubEntryConfig = VobSubEntryConfig.new(
+        360_000u64, // 4000 ms
+        .None,
+        false,
+        Coordinates.from_rect(200u16, 410u16, 16u16, 8u16)?,
+        [4u8, 5u8, 6u8, 0u8],
+        [15u8, 14u8, 13u8, 0u8],
+    )
+    let fp1: u64 = w.add_subtitle(cfg1, img1)?
+
+    // Subtitle 2: normal, starts at 6000 ms, missing stop_delay -> +5000ms = 11000 ms
+    let cfg2: VobSubEntryConfig = VobSubEntryConfig.new(
+        540_000u64, // 6000 ms
+        .None,
+        false,
+        Coordinates.from_rect(200u16, 410u16, 16u16, 8u16)?,
+        [1u8, 1u8, 1u8, 0u8],
+        [15u8, 15u8, 15u8, 0u8],
+    )
+    let fp2: u64 = w.add_subtitle(cfg2, img1)?
+
+    let pair: VobSubPair = w.finish()
+    // Each 2048-byte sector aligned
+    assert fp0 == 0u64
+    assert (fp1 % 2048u64) == 0u64 && fp1 >= 4096u64
+    assert (fp2 % 2048u64) == 0u64 && fp2 == fp1 + 2048u64
+    assert (pair.sub.len() % 2048u64) == 0u64
+
+    // Parse `.idx` and confirm filepos entries match
+    let idx: IdxIndex = parse_idx(pair.idx.view_of())?
+    assert idx.tracks.len() == 1u64
+    assert idx.tracks[0u64].entries.len() == 3u64
+    assert idx.tracks[0u64].entries[0u64].filepos == fp0
+    assert idx.tracks[0u64].entries[1u64].filepos == fp1
+    assert idx.tracks[0u64].entries[2u64].filepos == fp2
+
+    // Demux `.sub` and verify all 3 subtitles + multi-PES reassembly + end-time fixups
+    let subs: Vec<DecodedVobSub> = demux_vobsub(pair.sub.view_of())?
+    assert subs.len() == 3u64
+    assert subs[0u64].packet.in_scratch
+    assert subs[0u64].packet.forced
+    assert subs[0u64].packet.start_time_vobsub_ms() == 1_000u64
+    assert subs[0u64].end_time_vobsub_ms == 3_000u64
+    assert subs[0u64].raw_image.len() == 512u64
+    let j: u64 = 0u64
+    while j < 512u64 {
+        assert subs[0u64].raw_image[j] == img0[j]
+        j += 1u64
+    }
+
+    assert !subs[1u64].packet.in_scratch
+    assert subs[1u64].packet.start_time_vobsub_ms() == 4_000u64
+    assert subs[1u64].end_time_vobsub_ms == 5_999u64
+    assert subs[2u64].packet.start_time_vobsub_ms() == 6_000u64
+    assert subs[2u64].end_time_vobsub_ms == 11_000u64
+}
+
+test "idx_timestamp_parsing_positive_negative_and_errors" {
+    assert parse_idx_timestamp_ms(std.bytes.of_str("00:00:00:000").view_of())? == 0i64
+    assert parse_idx_timestamp_ms(std.bytes.of_str("+01:02:03:004").view_of())? == 3_723_004i64
+    assert parse_idx_timestamp_ms(std.bytes.of_str("-00:00:05:500").view_of())? == -5_500i64
+    assert parse_idx_timestamp_ms(std.bytes.of_str("2500").view_of())? == 2_500i64
+    assert parse_idx_timestamp_ms(std.bytes.of_str("-250").view_of())? == -250i64
+
+    assert (try parse_idx_timestamp_ms(std.bytes.of_str("00:60:00:000").view_of())) == .Err(.InvalidTimestamp)
+    assert (try parse_idx_timestamp_ms(std.bytes.of_str("00:00:60:000").view_of())) == .Err(.InvalidTimestamp)
+    assert (try parse_idx_timestamp_ms(std.bytes.of_str("00:00:00:1000").view_of())) == .Err(.InvalidTimestamp)
+    assert (try parse_idx_timestamp_ms(std.bytes.of_str("bad").view_of())) == .Err(.InvalidTimestamp)
+}
+
+test "idx_smoothing_and_align_all_variants" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("smoothing: ON\nalign: OFF at RIGHT MIDDLE\n")
+    let h1: IdxHeader = parse_idx_header(b.view_of())?
+    assert h1.smoothing == .On
+    assert !h1.align.enabled
+    assert h1.align.horiz == .Right
+    assert h1.align.vert == .Middle
+
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    b2.push_str("smooth: OFF\nalign: ON at LEFT TOP\n")
+    let h2: IdxHeader = parse_idx_header(b2.view_of())?
+    assert h2.smoothing == .Off
+    assert h2.align.enabled
+    assert h2.align.horiz == .Left
+    assert h2.align.vert == .Top
+}
+
+test "idx_invalid_palette_lengths_and_hex" {
+    let short_pal: Vec<u8> = std.bytes.of_str("palette: 000000, ffffff\n")
+    assert (try parse_idx_header(short_pal.view_of())) == .Err(.InvalidPaletteLength { found: 2u64 })
+
+    let bad_hex: Vec<u8> = std.bytes.of_str("palette: 0000ZZ, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000\n")
+    assert (try parse_idx_header(bad_hex.view_of())) == .Err(.InvalidHexValue)
+}
+
+test "mpeg_ps_rejects_bad_markers_and_truncation" {
+    // Truncated PS pack header (< 14 bytes)
+    let trunc: [u8; 10] = [0x00u8, 0x00u8, 0x01u8, 0xBAu8, 0x44u8, 0x00u8, 0x04u8, 0x00u8, 0x04u8, 0x01u8]
+    let it1: PsPesIter = PsPesIter.new(trunc)
+    assert (try it1.next()) is .Err(SubtitleError.Truncated { .. })
+
+    // Invalid PES pts_dts_flags = 0b01 (0x40) is skipped as invalid packet by PsPesIter
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_ps_pack_header(mut b, MpegClock.from_90k(0u64), 25200u32)
+    b.push_bytes([0x00u8, 0x00u8, 0x01u8, 0xBDu8, 0x00u8, 0x05u8, 0x80u8, 0x40u8, 0x00u8, 0x20u8, 0xAAu8])
+    let it2: PsPesIter = PsPesIter.new(b.view_of())
+    assert it2.next()? is .None
+}
+
+test "spu_fsta_only_and_missing_required_commands" {
+    // FSTA_DSP (0x00) alone without STA_DSP (0x01) is accepted per DVD-Video spec.
+    let valid_fsta_only: [u8; 32] = [
+        0x00u8, 0x20u8, 0x00u8, 0x08u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x05u8, 0x00u8, 0x08u8,
+        0x00u8,
+        0x03u8, 0x01u8, 0x23u8,
+        0x04u8, 0xFFu8, 0xF0u8,
+        0x05u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x03u8,
+        0x06u8, 0x00u8, 0x04u8, 0x00u8, 0x06u8,
+        0xFFu8,
+    ]
+    let pkt: SpuPacket = parse_spu_packet(valid_fsta_only, 90_000u64, 0x20u8, 0u64)?
+    assert pkt.forced
+    assert pkt.start_delay == 5u16
+    assert pkt.coords.width() == 4u16 && pkt.coords.height() == 4u16
+
+    // Missing SET_DSPXA (0x06) fails with MissingControlCommand { command: 0x06 }.
+    let missing_dspxa: [u8; 27] = [
+        0x00u8, 0x1Bu8, 0x00u8, 0x08u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x08u8,
+        0x01u8,
+        0x03u8, 0x01u8, 0x23u8,
+        0x04u8, 0xFFu8, 0xF0u8,
+        0x05u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x03u8,
+        0xFFu8,
+    ]
+    assert (try parse_spu_packet(missing_dspxa, 0u64, 0x20u8, 0u64))
+        == .Err(.MissingControlCommand { command: SPU_CMD_SET_DSPXA })
+}
+
+test "spu_multi_pes_interleaved_substream_and_buffer_too_small" {
+    let coords: Coordinates = Coordinates.from_rect(0u16, 0u16, 16u16, 4u16)?
+    let pixels: [u8; 64] = [2u8; 64]
+    let cfg: VobSubEntryConfig = VobSubEntryConfig.new(90_000u64, .Some(50u16), false, coords, [1u8, 2u8, 3u8, 0u8], [15u8, 15u8, 15u8, 0u8])
+    let spu: Vec<u8> = encode_spu_packet(cfg, pixels)?
+    let half: u64 = spu.len() / 2u64
+
+    // Interleave an unrelated substream 0x21 packet in the middle of substream 0x20's SPU!
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_ps_pes_spu_pack(mut b, MpegClock.from_90k(89_100u64), .Some(90_000u64), 0x20u8, spu.view_of()[0u64..half], false)?
+    write_ps_pes_spu_pack(mut b, MpegClock.from_90k(89_200u64), .None, 0x21u8, [0x99u8, 0x88u8], false)?
+    write_ps_pes_spu_pack(mut b, MpegClock.from_90k(89_300u64), .None, 0x20u8, spu.view_of()[half..spu.len()], false)?
+
+    // Too-small reassembly scratch fails with BufferTooSmall
+    let tiny_scratch: [u8; 8] = [0u8; 8]
+    let it_small: SpuStreamIter = SpuStreamIter.new(b.view_of())
+    assert (try it_small.next_into(mut tiny_scratch)) is .Err(SubtitleError.BufferTooSmall { .. })
+
+    // Adequate scratch skips 0x21 and reassembles 0x20 cleanly
+    let scratch: [u8; 256] = [0u8; 256]
+    let it: SpuStreamIter = SpuStreamIter.new(b.view_of())
+    let .Some(pkt) = it.next_into(mut scratch)? else { assert false }
+    assert pkt.in_scratch && pkt.substream_id == 0x20u8
+    let out: [u8; 64] = [0u8; 64]
+    assert decode_spu_stream_into(pkt, b.view_of(), scratch, mut out)? == 64u64
+    assert out[0u64] == 2u8 && out[63u64] == 2u8
+}
+
+test "dvd_rle_manual_tail_nibble_fallback_all_4_widths" {
+    // Hand-encoded scanlines right at the buffer tail (forcing the non-fast-path nibble decoder):
+    // 1) 1-nibble odd tail: `0x90` -> 2 px of c1 (width=2, 1 nibble + pad)
+    let out1: [u8; 2] = [0u8; 2]
+    assert decode_spu_rle_scanline([0x90u8], 0u64, 2u64, 0u16, mut out1, 0u64)? == 1u64
+    assert out1[0u64] == 1u8 && out1[1u64] == 1u8
+
+    // 2) 2-nibble exact 1-byte buffer: `0x16` -> count=5, color=2
+    let out2: [u8; 5] = [0u8; 5]
+    assert decode_spu_rle_scanline([0x16u8], 0u64, 5u64, 0u16, mut out2, 0u64)? == 1u64
+    assert out2[0u64] == 2u8 && out2[4u64] == 2u8
+
+    // 3) 3-nibble exact 2-byte buffer: `0x04, 0x30` -> `0x043` = count=16, color=3
+    let out3: [u8; 16] = [0u8; 16]
+    assert decode_spu_rle_scanline([0x04u8, 0x30u8], 0u64, 16u64, 0u16, mut out3, 0u64)? == 2u64
+    assert out3[0u64] == 3u8 && out3[15u64] == 3u8
+
+    // 4) 4-nibble EOL fill in exact 2-byte buffer: `0x00, 0x02` -> fill 20 px with color=2
+    let out4: [u8; 20] = [0u8; 20]
+    assert decode_spu_rle_scanline([0x00u8, 0x02u8], 0u64, 20u64, 0u16, mut out4, 0u64)? == 2u64
+    assert out4[0u64] == 2u8 && out4[19u64] == 2u8
+}

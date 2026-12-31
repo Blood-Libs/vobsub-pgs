@@ -1,0 +1,13 @@
+/// Pure Blood zero-allocation binary codecs for DVD VobSub (`.idx` + `.sub`
+/// MPEG-2 Program Stream / PES Private Stream 1 / DVD SPU control sequences &
+/// 2-bit interlaced RLE) and Blu-ray Presentation Graphic Stream PGS (`.sup`
+/// PDS/ODS/PCS/WDS/END segments, 8-bit RLE, Display Sets, and YCrCbA->RGBA),
+/// plus canonical `IdxWriter`, `VobSubWriter`, and `PgsWriter`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "vobsub_pgs"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

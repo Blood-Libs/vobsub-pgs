@@ -1,0 +1,471 @@
+/// Zero-allocation DVD SPU 2-bit interlaced RLE decoder (`decode_spu_into`,
+/// `decode_spu_stream_into`, `decode_spu_rgba_into`, `decode_spu_stream_rgba_into`)
+/// and canonical DVD SPU 2-bit RLE encoder (`encode_spu_rle_field`,
+/// `encode_spu_rle_interlaced`).
+///
+/// Implements the exact DVD-Video sub-picture nibble-stream RLE specification:
+/// - 1 nibble  (`0x4..0xF`):     count `1..=3`,   color `0..=3`
+/// - 2 nibbles (`0x10..0x3F`):   count `4..=15`,  color `0..=3`
+/// - 3 nibbles (`0x040..0x0FF`): count `16..=63`, color `0..=3`
+/// - 4 nibbles (`0x004..0x3FF`): count `1..=255`, color `0..=3`
+/// - 4 nibbles (`0x000..0x003`): run-to-end-of-line (`count = width - x`), color `0..=3`
+/// Plus end-of-scanline byte alignment when finishing on an odd nibble.
+namespace vobsub_pgs
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Nibble-Stream RLE Decoder
+// ---------------------------------------------------------------------------
+
+/// Read one 4-bit nibble at index `nib_pos` (MSB-first within each byte) inside `field`.
+@inline(always)
+priv fn read_nibble(field: [u8], nib_pos: u64, max_nibbles: u64) -> u8 fails { SubtitleError } {
+    if nib_pos >= max_nibbles {
+        fail .InvalidRleData
+    }
+    let byte: u8 = field[nib_pos >> 1u64]
+    if (nib_pos & 1u64) == 0u64 {
+        byte >> 4u8
+    } else {
+        byte & 0x0Fu8
+    }
+}
+
+/// Decode one DVD SPU 2-bit RLE scanline from `field[start_byte..]` into `out[row_off..row_off + width]`.
+///
+/// Uses a 16-bit big-endian prefix fast path (`nib_pos + 5 <= max_nib`) that decodes all
+/// 5 DVD RLE token widths with 1 bounds check per run, falling back to exact nibble reads
+/// at the tail of the buffer. Returns input bytes consumed including byte alignment.
+/// Zero heap allocations.
+pub fn decode_spu_rle_scanline(
+    field: [u8],
+    start_byte: u64,
+    width: u64,
+    line_num: u16,
+    mut out: [u8],
+    row_off: u64,
+) -> u64 fails { SubtitleError } {
+    let field_len: u64 = field.len()
+    if start_byte > field_len {
+        fail .InvalidRleData
+    }
+    let nib_start: u64 = start_byte << 1u64
+    let nib_pos: u64 = nib_start
+    let max_nib: u64 = field_len << 1u64
+    let fast_limit: u64 = if max_nib >= 5u64 { max_nib - 5u64 } else { 0u64 }
+    let x: u64 = 0u64
+
+    while x < width {
+        let count: u64 = 0u64
+        let color: u8 = 0u8
+
+        if nib_pos <= fast_limit && max_nib >= 5u64 {
+            let bi: u64 = nib_pos >> 1u64
+            let w16: u16 = if (nib_pos & 1u64) == 0u64 {
+                (field[bi].to_u16() << 8u16) | field[bi + 1u64].to_u16()
+            } else {
+                (((field[bi] & 0x0Fu8).to_u16()) << 12u16)
+                    | (field[bi + 1u64].to_u16() << 4u16)
+                    | (field[bi + 2u64] >> 4u8).to_u16()
+            }
+            if w16 >= 0x4000u16 {
+                count = (w16 >> 14u16).to_u64()
+                color = ((w16 >> 12u16) & 0x03u16).to_u8()
+                nib_pos += 1u64
+            } else if w16 >= 0x1000u16 {
+                count = (w16 >> 10u16).to_u64()
+                color = ((w16 >> 8u16) & 0x03u16).to_u8()
+                nib_pos += 2u64
+            } else if w16 >= 0x0400u16 {
+                count = (w16 >> 6u16).to_u64()
+                color = ((w16 >> 4u16) & 0x03u16).to_u8()
+                nib_pos += 3u64
+            } else {
+                let raw_cnt: u64 = (w16 >> 2u16).to_u64()
+                color = (w16 & 0x03u16).to_u8()
+                count = if raw_cnt == 0u64 { width - x } else { raw_cnt }
+                nib_pos += 4u64
+            }
+        } else {
+            let n0: u8 = read_nibble(field, nib_pos, max_nib)?
+            nib_pos += 1u64
+            if n0 >= 4u8 {
+                count = (n0 >> 2u8).to_u64()
+                color = n0 & 0x03u8
+            } else if n0 != 0u8 {
+                let n1: u8 = read_nibble(field, nib_pos, max_nib)?
+                nib_pos += 1u64
+                let v8: u8 = (n0 << 4u8) | n1
+                count = (v8 >> 2u8).to_u64()
+                color = v8 & 0x03u8
+            } else {
+                let n1: u8 = read_nibble(field, nib_pos, max_nib)?
+                nib_pos += 1u64
+                let n2: u8 = read_nibble(field, nib_pos, max_nib)?
+                nib_pos += 1u64
+                if n1 >= 4u8 {
+                    let v12: u16 = (n1.to_u16() << 4u16) | n2.to_u16()
+                    count = (v12 >> 2u16).to_u64()
+                    color = (v12 & 0x03u16).to_u8()
+                } else {
+                    let n3: u8 = read_nibble(field, nib_pos, max_nib)?
+                    nib_pos += 1u64
+                    let v16: u16 = (n1.to_u16() << 8u16) | (n2.to_u16() << 4u16) | n3.to_u16()
+                    let raw_cnt: u64 = (v16 >> 2u16).to_u64()
+                    color = (v16 & 0x03u16).to_u8()
+                    count = if raw_cnt == 0u64 { width - x } else { raw_cnt }
+                }
+            }
+        }
+
+        if x + count > width {
+            fail .ScanLineTooLong { line: line_num, x: x + count, width }
+        }
+        let dst: u64 = row_off + x
+        let end_dst: u64 = dst + count
+        while dst < end_dst {
+            out[dst] = color
+            dst += 1u64
+        }
+        x += count
+    }
+
+    // Align up to next full byte if line ended on an odd nibble.
+    if (nib_pos & 1u64) != 0u64 {
+        nib_pos += 1u64
+    }
+    (nib_pos - nib_start) >> 1u64
+}
+
+/// Decode one DVD SPU 2-bit RLE scanline directly into an RGBA32 destination buffer
+/// (`4` bytes per pixel) using a 4-entry `Rgba` LUT. Zero heap allocations.
+priv fn decode_spu_rle_scanline_rgba(
+    field: [u8],
+    start_byte: u64,
+    width: u64,
+    line_num: u16,
+    lut: [Rgba; 4],
+    mut out_rgba: [u8],
+    row_byte_off: u64,
+) -> u64 fails { SubtitleError } {
+    let field_len: u64 = field.len()
+    if start_byte > field_len {
+        fail .InvalidRleData
+    }
+    let nib_start: u64 = start_byte << 1u64
+    let nib_pos: u64 = nib_start
+    let max_nib: u64 = field_len << 1u64
+    let x: u64 = 0u64
+
+    while x < width {
+        let n0: u8 = read_nibble(field, nib_pos, max_nib)?
+        nib_pos += 1u64
+        let count: u64 = 0u64
+        let color: u8 = 0u8
+
+        if n0 >= 4u8 {
+            count = (n0 >> 2u8).to_u64()
+            color = n0 & 0x03u8
+        } else if n0 != 0u8 {
+            let n1: u8 = read_nibble(field, nib_pos, max_nib)?
+            nib_pos += 1u64
+            let v8: u8 = (n0 << 4u8) | n1
+            count = (v8 >> 2u8).to_u64()
+            color = v8 & 0x03u8
+        } else {
+            let n1: u8 = read_nibble(field, nib_pos, max_nib)?
+            nib_pos += 1u64
+            let n2: u8 = read_nibble(field, nib_pos, max_nib)?
+            nib_pos += 1u64
+            if n1 >= 4u8 {
+                let v12: u16 = (n1.to_u16() << 4u16) | n2.to_u16()
+                count = (v12 >> 2u16).to_u64()
+                color = (v12 & 0x03u16).to_u8()
+            } else {
+                let n3: u8 = read_nibble(field, nib_pos, max_nib)?
+                nib_pos += 1u64
+                let v16: u16 = (n1.to_u16() << 8u16) | (n2.to_u16() << 4u16) | n3.to_u16()
+                let raw_cnt: u64 = (v16 >> 2u16).to_u64()
+                color = (v16 & 0x03u16).to_u8()
+                count = if raw_cnt == 0u64 { width - x } else { raw_cnt }
+            }
+        }
+
+        if x + count > width {
+            fail .ScanLineTooLong { line: line_num, x: x + count, width }
+        }
+        let px: Rgba = lut[color.to_u64()]
+        let dst: u64 = row_byte_off + (x * 4u64)
+        let rem: u64 = count
+        while rem > 0u64 {
+            out_rgba[dst] = px.r
+            out_rgba[dst + 1u64] = px.g
+            out_rgba[dst + 2u64] = px.b
+            out_rgba[dst + 3u64] = px.a
+            dst += 4u64
+            rem -= 1u64
+        }
+        x += count
+    }
+
+    if (nib_pos & 1u64) != 0u64 {
+        nib_pos += 1u64
+    }
+    (nib_pos - nib_start) >> 1u64
+}
+
+/// Decode a DVD SPU packet's interlaced 2-bit RLE image into caller buffer `out`
+/// (row-major 1 byte per pixel holding raw index `0..=3`).
+///
+/// Returns `width * height`. Performs **0 heap allocations** (`@budget(max_heap_allocs: 0)`).
+pub fn decode_spu_into(
+    pkt: SpuPacket,
+    spu_bytes: [u8],
+    mut out: [u8],
+) -> u64 fails { SubtitleError } {
+    let w: u64 = pkt.coords.width().to_u64()
+    let h: u64 = pkt.coords.height().to_u64()
+    let npix: u64 = checked_mul_u64(w, h)?
+    if out.len() < npix {
+        fail .BufferTooSmall { needed: npix, provided: out.len() }
+    }
+    let spu_len: u64 = pkt.spu_size.to_u64()
+    if spu_bytes.len() < spu_len {
+        fail .Truncated { needed: spu_len, available: spu_bytes.len() }
+    }
+    let rle_end: u64 = {
+        let d2: u64 = pkt.dcsqt_offset.to_u64() + 2u64
+        if d2 <= spu_len { d2 } else { spu_len }
+    }
+    let s0: u64 = pkt.top_rle_offset.to_u64()
+    let s1: u64 = pkt.bottom_rle_offset.to_u64()
+    if s0 > s1 || s1 > rle_end {
+        fail .InvalidRleOffsets { top: pkt.top_rle_offset, bottom: pkt.bottom_rle_offset, limit: rle_end }
+    }
+    let field0: [u8] = spu_bytes[s0..rle_end]
+    let field1: [u8] = spu_bytes[s1..rle_end]
+    let off0: u64 = 0u64
+    let off1: u64 = 0u64
+    let y: u64 = 0u64
+    while y < h {
+        let row_off: u64 = y * w
+        if (y & 1u64) == 0u64 {
+            let consumed: u64 = decode_spu_rle_scanline(field0, off0, w, y.to_u16(), mut out, row_off)?
+            off0 += consumed
+        } else {
+            let consumed: u64 = decode_spu_rle_scanline(field1, off1, w, y.to_u16(), mut out, row_off)?
+            off1 += consumed
+        }
+        y += 1u64
+    }
+    npix
+}
+
+/// Zero-allocation helper decoding an `SpuPacket` yielded by `SpuStreamIter.next_into`:
+/// reads directly from `sub_data` for single-PES packets or `reassembly` for multi-PES packets.
+pub fn decode_spu_stream_into(
+    pkt: SpuPacket,
+    sub_data: [u8],
+    reassembly: [u8],
+    mut out: [u8],
+) -> u64 fails { SubtitleError } {
+    let spu_len: u64 = pkt.spu_size.to_u64()
+    if pkt.in_scratch {
+        decode_spu_into(pkt, reassembly[0u64..spu_len], mut out)?
+    } else {
+        decode_spu_into(pkt, sub_data[pkt.source_offset..pkt.source_offset + spu_len], mut out)?
+    }
+}
+
+/// Decode a DVD SPU packet's interlaced 2-bit RLE image directly into caller RGBA32 buffer
+/// `out_rgba` (`width * height * 4` bytes, `[R, G, B, A, ...]`) using `palette_16`.
+///
+/// Returns `width * height * 4`. Performs **0 heap allocations** (`@budget(max_heap_allocs: 0)`).
+pub fn decode_spu_rgba_into(
+    pkt: SpuPacket,
+    spu_bytes: [u8],
+    palette_16: [Rgb; 16],
+    mut out_rgba: [u8],
+) -> u64 fails { SubtitleError } {
+    let w: u64 = pkt.coords.width().to_u64()
+    let h: u64 = pkt.coords.height().to_u64()
+    let npix: u64 = checked_mul_u64(w, h)?
+    let nbytes: u64 = checked_mul_u64(npix, 4u64)?
+    if out_rgba.len() < nbytes {
+        fail .BufferTooSmall { needed: nbytes, provided: out_rgba.len() }
+    }
+    let spu_len: u64 = pkt.spu_size.to_u64()
+    if spu_bytes.len() < spu_len {
+        fail .Truncated { needed: spu_len, available: spu_bytes.len() }
+    }
+    let rle_end: u64 = {
+        let d2: u64 = pkt.dcsqt_offset.to_u64() + 2u64
+        if d2 <= spu_len { d2 } else { spu_len }
+    }
+    let s0: u64 = pkt.top_rle_offset.to_u64()
+    let s1: u64 = pkt.bottom_rle_offset.to_u64()
+    if s0 > s1 || s1 > rle_end {
+        fail .InvalidRleOffsets { top: pkt.top_rle_offset, bottom: pkt.bottom_rle_offset, limit: rle_end }
+    }
+    let lut: [Rgba; 4] = pkt.rgba_lut(palette_16)
+    let field0: [u8] = spu_bytes[s0..rle_end]
+    let field1: [u8] = spu_bytes[s1..rle_end]
+    let off0: u64 = 0u64
+    let off1: u64 = 0u64
+    let row_stride: u64 = w * 4u64
+    let y: u64 = 0u64
+    while y < h {
+        let row_byte_off: u64 = y * row_stride
+        if (y & 1u64) == 0u64 {
+            let consumed: u64 = decode_spu_rle_scanline_rgba(
+                field0, off0, w, y.to_u16(), lut, mut out_rgba, row_byte_off,
+            )?
+            off0 += consumed
+        } else {
+            let consumed: u64 = decode_spu_rle_scanline_rgba(
+                field1, off1, w, y.to_u16(), lut, mut out_rgba, row_byte_off,
+            )?
+            off1 += consumed
+        }
+        y += 1u64
+    }
+    nbytes
+}
+
+/// Zero-allocation helper decoding an `SpuPacket` from `SpuStreamIter` directly to RGBA32.
+pub fn decode_spu_stream_rgba_into(
+    pkt: SpuPacket,
+    sub_data: [u8],
+    reassembly: [u8],
+    palette_16: [Rgb; 16],
+    mut out_rgba: [u8],
+) -> u64 fails { SubtitleError } {
+    let spu_len: u64 = pkt.spu_size.to_u64()
+    if pkt.in_scratch {
+        decode_spu_rgba_into(pkt, reassembly[0u64..spu_len], palette_16, mut out_rgba)?
+    } else {
+        decode_spu_rgba_into(pkt, sub_data[pkt.source_offset..pkt.source_offset + spu_len], palette_16, mut out_rgba)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DVD SPU 2-bit RLE Encoder
+// ---------------------------------------------------------------------------
+
+priv struct NibbleWriter {
+    pub buf: std.bytes.Bytes
+    priv pending_hi: u8
+    priv has_hi: bool
+}
+
+priv fn NibbleWriter.new(cap: u64) -> NibbleWriter {
+    NibbleWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        pending_hi: 0u8,
+        has_hi: false,
+    }
+}
+
+@inline(always)
+priv fn NibbleWriter.push_nibble(mut w: NibbleWriter, nib: u8) {
+    let n4: u8 = nib & 0x0Fu8
+    if w.has_hi {
+        w.buf.push_byte((w.pending_hi << 4u8) | n4)
+        w.has_hi = false
+    } else {
+        w.pending_hi = n4
+        w.has_hi = true
+    }
+}
+
+@inline(always)
+priv fn NibbleWriter.align_byte(mut w: NibbleWriter) {
+    if w.has_hi {
+        w.buf.push_byte(w.pending_hi << 4u8)
+        w.has_hi = false
+    }
+}
+
+priv fn NibbleWriter.emit_run(mut w: NibbleWriter, count: u64, color: u8, at_eol: bool) {
+    let c2: u8 = color & 0x03u8
+    // Use 4-nibble EOL fill (`0x000 | c2`) whenever a trailing run is >= 64 pixels
+    // (shorter than emitting multiple 4-nibble runs for >255 px and canonical for EOL).
+    if at_eol && count >= 64u64 {
+        w.push_nibble(0u8)
+        w.push_nibble(0u8)
+        w.push_nibble(0u8)
+        w.push_nibble(c2)
+        return
+    }
+    let rem: u64 = count
+    while rem > 0u64 {
+        let chunk: u64 = if rem > 255u64 { 255u64 } else { rem }
+        if chunk <= 3u64 {
+            w.push_nibble(((chunk.to_u8()) << 2u8) | c2)
+        } else if chunk <= 15u64 {
+            let v: u8 = ((chunk.to_u8()) << 2u8) | c2
+            w.push_nibble(v >> 4u8)
+            w.push_nibble(v & 0x0Fu8)
+        } else if chunk <= 63u64 {
+            let v: u16 = ((chunk.to_u16()) << 2u16) | c2.to_u16()
+            w.push_nibble(0u8)
+            w.push_nibble(((v >> 4u16) & 0x0Fu16).to_u8())
+            w.push_nibble((v & 0x0Fu16).to_u8())
+        } else {
+            let v: u16 = ((chunk.to_u16()) << 2u16) | c2.to_u16()
+            w.push_nibble(0u8)
+            w.push_nibble(((v >> 8u16) & 0x0Fu16).to_u8())
+            w.push_nibble(((v >> 4u16) & 0x0Fu16).to_u8())
+            w.push_nibble((v & 0x0Fu16).to_u8())
+        }
+        rem -= chunk
+    }
+}
+
+/// Encode either the even (`odd_field = false`) or odd (`odd_field = true`) scanlines of a
+/// row-major 2-bit pixel image (`pixels[0..width*height]`, values `0..=3`) into DVD SPU RLE bytes.
+pub fn encode_spu_rle_field(
+    pixels: [u8],
+    width: u16,
+    height: u16,
+    odd_field: bool,
+) -> Vec<u8> fails { SubtitleError } {
+    let w: u64 = width.to_u64()
+    let h: u64 = height.to_u64()
+    let expected: u64 = checked_mul_u64(w, h)?
+    if w == 0u64 || h == 0u64 || pixels.len() != expected {
+        fail .InvalidWriterInput
+    }
+    let nw: NibbleWriter = NibbleWriter.new(expected / 4u64 + 16u64)
+    let y: u64 = if odd_field { 1u64 } else { 0u64 }
+    while y < h {
+        let row_off: u64 = y * w
+        let x: u64 = 0u64
+        while x < w {
+            let color: u8 = pixels[row_off + x]
+            if color > 3u8 {
+                fail .InvalidWriterInput
+            }
+            let run: u64 = 1u64
+            while x + run < w && pixels[row_off + x + run] == color {
+                run += 1u64
+            }
+            let at_eol: bool = (x + run) == w
+            nw.emit_run(run, color, at_eol)
+            x += run
+        }
+        nw.align_byte()
+        y += 2u64
+    }
+    nw.buf.into_vec()
+}
+
+/// Encode both interlaced DVD SPU fields `(top_even_rle, bottom_odd_rle)`.
+pub fn encode_spu_rle_interlaced(
+    pixels: [u8],
+    width: u16,
+    height: u16,
+) -> (Vec<u8>, Vec<u8>) fails { SubtitleError } {
+    let top: Vec<u8> = encode_spu_rle_field(pixels, width, height, false)?
+    let bottom: Vec<u8> = encode_spu_rle_field(pixels, width, height, true)?
+    (top, bottom)
+}

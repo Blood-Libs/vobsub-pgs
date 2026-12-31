@@ -1,0 +1,220 @@
+/// Canonical DVD VobSub (`.idx` + `.sub`) pair writer (`VobSubWriter`).
+///
+/// Emits MPEG-2 Program Stream packs (`0x00 0x00 0x01 0xBA`) + Private Stream 1 PES
+/// packets (`0x00 0x00 0x01 0xBD`, 33-bit PTS, `substream_id`, automatic multi-PES
+/// fragmentation for large SPUs, optional 2048-byte DVD sector padding) + valid DVD SPU
+/// packets with interlaced 2-bit RLE and `DCSQ` control tables, synchronized with a
+/// v7 `.idx` index — 100% readable by upstream Rust `vobsub 0.2.3`.
+namespace vobsub_pgs
+
+/// Configuration for a single DVD SPU subtitle emitted by `VobSubWriter`.
+@derive(Copy, Eq, Show)
+pub struct VobSubEntryConfig {
+    /// Base 33-bit PES Presentation Time Stamp (90 kHz ticks).
+    pub pts_90k: u64
+    /// Start display delay written into DCSQ 0 (`STA_DSP` / `FSTA_DSP`).
+    pub start_delay: u16
+    /// Optional stop display delay written into DCSQ 1 (`STP_DSP`).
+    pub stop_delay: Option<u16>
+    /// If `true`, emits `FSTA_DSP` (`0x00`) alongside `STA_DSP` (`0x01`) for forced display.
+    pub forced: bool
+    /// Inclusive display rectangle (`SET_DAREA` `0x05`).
+    pub coords: Coordinates
+    /// 4-entry palette index map (`SET_COLOR` `0x03`, wire order `[c3, c2, c1, c0]`, each `0..=15`).
+    pub palette: [u8; 4]
+    /// 4-entry alpha contrast map (`SET_CONTR` `0x04`, wire order `[a3, a2, a1, a0]`, each `0..=15`).
+    pub alpha: [u8; 4]
+    /// Private Stream 1 sub-stream ID (typically `0x20` for subtitle track 0).
+    pub substream_id: u8
+    /// Maximum SPU payload bytes per PES packet (default `2016`; lower values force multi-PES split).
+    pub max_pes_payload: u16
+}
+
+/// Construct a standard `VobSubEntryConfig` with default `substream_id = 0x20` and `max_pes_payload = 2016`.
+pub fn VobSubEntryConfig.new(
+    pts_90k: u64,
+    stop_delay: Option<u16>,
+    forced: bool,
+    coords: Coordinates,
+    palette: [u8; 4],
+    alpha: [u8; 4],
+) -> VobSubEntryConfig {
+    VobSubEntryConfig {
+        pts_90k,
+        start_delay: 0u16,
+        stop_delay,
+        forced,
+        coords,
+        palette,
+        alpha,
+        substream_id: 0x20u8,
+        max_pes_payload: 2016u16,
+    }
+}
+
+/// Encode a single complete DVD SPU packet (`spu_size`, `dcsqt_offset`, interlaced 2-bit RLE,
+/// and `DCSQ` control table) into owned bytes.
+pub fn encode_spu_packet(cfg: VobSubEntryConfig, pixels: [u8]) -> Vec<u8> fails { SubtitleError } {
+    if cfg.coords.x2 <= cfg.coords.x1
+        || cfg.coords.y2 <= cfg.coords.y1
+        || cfg.coords.x2 > 4095u16
+        || cfg.coords.y2 > 4095u16
+    {
+        fail .InvalidBoundingBox {
+            x1: cfg.coords.x1,
+            y1: cfg.coords.y1,
+            x2: cfg.coords.x2,
+            y2: cfg.coords.y2,
+        }
+    }
+    let w: u16 = cfg.coords.width()
+    let h: u16 = cfg.coords.height()
+    let (top_rle, bot_rle) = encode_spu_rle_interlaced(pixels, w, h)?
+
+    let top_off: u64 = 4u64
+    let bot_off: u64 = top_off + top_rle.len()
+    let dcsq0_off: u64 = bot_off + bot_rle.len()
+
+    // DCSQ 0 length: date(2) + next(2) + [FSTA(1)] + STA(1) + COLOR(3) + CONTR(3) + DAREA(7) + DSPXA(5) + END(1)
+    let dcsq0_len: u64 = 4u64 + (if cfg.forced { 1u64 } else { 0u64 }) + 1u64 + 3u64 + 3u64 + 7u64 + 5u64 + 1u64
+    let has_stop: bool = cfg.stop_delay is .Some(_)
+    let dcsq1_off: u64 = if has_stop { dcsq0_off + dcsq0_len } else { dcsq0_off }
+    let dcsq1_len: u64 = if has_stop { 6u64 } else { 0u64 }
+    let total_size: u64 = dcsq0_off + dcsq0_len + dcsq1_len
+    if total_size > 65535u64 || dcsq1_off > 65535u64 {
+        fail .InvalidWriterInput
+    }
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_size)
+    // Header: spu_size (2B), dcsqt_offset (2B)
+    b.push_u16_be(total_size.to_u16())
+    b.push_u16_be(dcsq0_off.to_u16())
+    // Interlaced RLE fields
+    b.push_bytes(top_rle.view_of())
+    b.push_bytes(bot_rle.view_of())
+
+    // DCSQ 0
+    b.push_u16_be(cfg.start_delay)
+    b.push_u16_be(dcsq1_off.to_u16())
+    if cfg.forced {
+        b.push_byte(SPU_CMD_FSTA_DSP)
+    }
+    b.push_byte(SPU_CMD_STA_DSP)
+    // SET_COLOR (0x03)
+    b.push_byte(SPU_CMD_SET_COLOR)
+    b.push_byte(((cfg.palette[0u64] & 0x0Fu8) << 4u8) | (cfg.palette[1u64] & 0x0Fu8))
+    b.push_byte(((cfg.palette[2u64] & 0x0Fu8) << 4u8) | (cfg.palette[3u64] & 0x0Fu8))
+    // SET_CONTR (0x04)
+    b.push_byte(SPU_CMD_SET_CONTR)
+    b.push_byte(((cfg.alpha[0u64] & 0x0Fu8) << 4u8) | (cfg.alpha[1u64] & 0x0Fu8))
+    b.push_byte(((cfg.alpha[2u64] & 0x0Fu8) << 4u8) | (cfg.alpha[3u64] & 0x0Fu8))
+    // SET_DAREA (0x05): x1(12), x2(12), y1(12), y2(12)
+    b.push_byte(SPU_CMD_SET_DAREA)
+    b.push_byte(((cfg.coords.x1 >> 4u16) & 0xFFu16).to_u8())
+    b.push_byte((((cfg.coords.x1 & 0x0Fu16) << 4u16) | ((cfg.coords.x2 >> 8u16) & 0x0Fu16)).to_u8())
+    b.push_byte((cfg.coords.x2 & 0xFFu16).to_u8())
+    b.push_byte(((cfg.coords.y1 >> 4u16) & 0xFFu16).to_u8())
+    b.push_byte((((cfg.coords.y1 & 0x0Fu16) << 4u16) | ((cfg.coords.y2 >> 8u16) & 0x0Fu16)).to_u8())
+    b.push_byte((cfg.coords.y2 & 0xFFu16).to_u8())
+    // SET_DSPXA (0x06): top_offset(16), bottom_offset(16)
+    b.push_byte(SPU_CMD_SET_DSPXA)
+    b.push_u16_be(top_off.to_u16())
+    b.push_u16_be(bot_off.to_u16())
+    // CMD_END (0xFF)
+    b.push_byte(SPU_CMD_END)
+
+    // DCSQ 1 (optional STP_DSP)
+    if cfg.stop_delay is .Some(stop_d) {
+        b.push_u16_be(stop_d)
+        b.push_u16_be(dcsq1_off.to_u16())
+        b.push_byte(SPU_CMD_STP_DSP)
+        b.push_byte(SPU_CMD_END)
+    }
+
+    b.into_vec()
+}
+
+/// Completed `.idx` + `.sub` VobSub file pair produced by `VobSubWriter`.
+@derive(Eq)
+pub struct VobSubPair {
+    pub idx: Vec<u8>
+    pub sub: Vec<u8>
+}
+
+/// Canonical DVD VobSub writer emitting paired `.idx` text index and `.sub` MPEG-2 PS streams.
+pub struct VobSubWriter {
+    pub idx_writer: IdxWriter
+    pub sub_buf: std.bytes.Bytes
+    pub pad_to_2048: bool
+}
+
+/// Construct a `VobSubWriter` with global `.idx` header `hdr` and initial language track.
+pub fn VobSubWriter.new(
+    hdr: IdxHeader,
+    lang: str,
+    track_index: u16,
+    pad_to_2048: bool,
+) -> VobSubWriter {
+    let iw: IdxWriter = IdxWriter.new(hdr)
+    iw.begin_track(lang, track_index, .None)
+    VobSubWriter {
+        idx_writer: iw,
+        sub_buf: std.bytes.Bytes.with_capacity(4096u64),
+        pad_to_2048,
+    }
+}
+
+/// Append one subtitle to both `.sub` (MPEG-2 PS + 1 or more Private Stream 1 PES packets)
+/// and `.idx` (`timestamp` + exact `.sub` `filepos`).
+///
+/// Returns the byte offset (`filepos`) of the first MPEG-2 PS pack written to `.sub`.
+pub fn VobSubWriter.add_subtitle(
+    mut w: VobSubWriter,
+    cfg: VobSubEntryConfig,
+    pixels: [u8],
+) -> u64 fails { SubtitleError } {
+    if cfg.max_pes_payload < 16u16 {
+        fail .InvalidWriterInput
+    }
+    let spu: Vec<u8> = encode_spu_packet(cfg, pixels)?
+    let spu_view: [u8] = spu.view_of()
+    let spu_len: u64 = spu_view.len()
+    let filepos: u64 = w.sub_buf.len()
+
+    let max_first: u64 = cfg.max_pes_payload.to_u64()
+    // Continuation packets carry no 5-byte PTS, so allow +5 bytes if within 65500.
+    let max_cont: u64 = if max_first + 5u64 <= 65500u64 { max_first + 5u64 } else { max_first }
+
+    let off: u64 = 0u64
+    let is_first: bool = true
+    while off < spu_len {
+        let cap: u64 = if is_first { max_first } else { max_cont }
+        let rem: u64 = spu_len - off
+        let chunk_len: u64 = if rem < cap { rem } else { cap }
+        let chunk: [u8] = spu_view[off..off + chunk_len]
+        let scr_base: u64 = if cfg.pts_90k > 900u64 { cfg.pts_90k - 900u64 } else { 0u64 }
+        let pts_opt: Option<u64> = if is_first { .Some(cfg.pts_90k) } else { .None }
+        write_ps_pes_spu_pack(
+            mut w.sub_buf,
+            MpegClock.from_90k(scr_base),
+            pts_opt,
+            cfg.substream_id,
+            chunk,
+            w.pad_to_2048,
+        )?
+        off += chunk_len
+        is_first = false
+    }
+
+    let ts_ms: i64 = (((cfg.pts_90k + 45u64) / 90u64) + (cfg.start_delay.to_u64() * 10u64)).to_i64()
+    w.idx_writer.add_entry(ts_ms, filepos)
+    filepos
+}
+
+/// Finalize and return the paired `.idx` and `.sub` byte vectors.
+pub fn VobSubWriter.finish(move w: VobSubWriter) -> VobSubPair {
+    VobSubPair {
+        idx: w.idx_writer.finish(),
+        sub: w.sub_buf.into_vec(),
+    }
+}

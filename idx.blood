@@ -1,0 +1,1220 @@
+/// Zero-allocation DVD VobSub `.idx` text index parser (`parse_idx_header`,
+/// `IdxEntryIter`), owned index representation (`IdxIndex`, `parse_idx`), and
+/// canonical v7 `.idx` writer (`IdxWriter`).
+///
+/// Parses all standard VobSub v7 directives: `size`, `org`, `scale`, `alpha`,
+/// `smooth` / `smoothing`, `fadein/out`, `align`, `time offset`, `forced subs`,
+/// `palette` (16 × 24-bit RGB hex), `custom colors`, `langidx`, `id: <lang>, index: <n>`,
+/// `alt:`, `delay:`, and `timestamp: HH:MM:SS:mmm, filepos: XXXXXXXXX`.
+namespace vobsub_pgs
+
+// ---------------------------------------------------------------------------
+// Header & Entry Types (Zero-Alloc `@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// VobSub `.idx` smoothing directive (`smooth: OFF | ON | OLD`).
+@derive(Copy, Eq, Show)
+pub enum SmoothingMode {
+    Off
+    On
+    Old
+}
+
+/// Horizontal alignment in `.idx` `align:` directive.
+@derive(Copy, Eq, Show)
+pub enum AlignHoriz {
+    Left
+    Center
+    Right
+}
+
+/// Vertical alignment in `.idx` `align:` directive.
+@derive(Copy, Eq, Show)
+pub enum AlignVert {
+    Top
+    Middle
+    Bottom
+}
+
+/// Parsed `align: ON|OFF at <HORIZ> <VERT>` directive.
+@derive(Copy, Eq, Show)
+pub struct AlignConfig {
+    pub enabled: bool
+    pub horiz: AlignHoriz
+    pub vert: AlignVert
+}
+
+pub fn AlignConfig.default_val() -> AlignConfig {
+    AlignConfig { enabled: false, horiz: .Left, vert: .Top }
+}
+
+/// Parsed `custom colors: ON|OFF, tridx: XXXX, colors: RRGGBB, ...` directive.
+@derive(Copy, Eq, Show)
+pub struct CustomColors {
+    pub enabled: bool
+    pub tridx: [bool; 4]
+    pub colors: [Rgb; 4]
+}
+
+pub fn CustomColors.default_val() -> CustomColors {
+    let z: Rgb = Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    CustomColors {
+        enabled: false,
+        tridx: [false, false, false, false],
+        colors: [z, z, z, z],
+    }
+}
+
+/// Complete `.idx` global header metadata (zero-alloc `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct IdxHeader {
+    pub size_width: u16
+    pub size_height: u16
+    pub org_x: i32
+    pub org_y: i32
+    pub scale_x: u16
+    pub scale_y: u16
+    pub alpha_percent: u16
+    pub smoothing: SmoothingMode
+    pub fade_in_ms: u32
+    pub fade_out_ms: u32
+    pub align: AlignConfig
+    pub time_offset_ms: i64
+    pub forced_subs: bool
+    pub has_palette: bool
+    pub palette: [Rgb; 16]
+    pub custom_colors: CustomColors
+    pub lang_idx: u16
+}
+
+/// Standard default `.idx` header (`720x480`, 100% scale/alpha, standard 16-color palette).
+pub fn IdxHeader.default_val() -> IdxHeader {
+    IdxHeader {
+        size_width: 720u16,
+        size_height: 480u16,
+        org_x: 0i32,
+        org_y: 0i32,
+        scale_x: 100u16,
+        scale_y: 100u16,
+        alpha_percent: 100u16,
+        smoothing: .Off,
+        fade_in_ms: 0u32,
+        fade_out_ms: 0u32,
+        align: AlignConfig.default_val(),
+        time_offset_ms: 0i64,
+        forced_subs: false,
+        has_palette: false,
+        palette: default_vobsub_palette(),
+        custom_colors: CustomColors.default_val(),
+        lang_idx: 0u16,
+    }
+}
+
+/// Standard 16-color DVD VobSub RGB palette.
+pub fn default_vobsub_palette() -> [Rgb; 16] {
+    [
+        Rgb.from_u32(0x000000u32),
+        Rgb.from_u32(0xF0F0F0u32),
+        Rgb.from_u32(0xCCCCCCu32),
+        Rgb.from_u32(0x999999u32),
+        Rgb.from_u32(0x3333FAu32),
+        Rgb.from_u32(0x1111BBu32),
+        Rgb.from_u32(0xFA3333u32),
+        Rgb.from_u32(0xBB1111u32),
+        Rgb.from_u32(0x33FA33u32),
+        Rgb.from_u32(0x11BB11u32),
+        Rgb.from_u32(0xFAFA33u32),
+        Rgb.from_u32(0xBBBB11u32),
+        Rgb.from_u32(0xFA33FAu32),
+        Rgb.from_u32(0xBB11BBu32),
+        Rgb.from_u32(0x33FAFAu32),
+        Rgb.from_u32(0x11BBBBu32),
+    ]
+}
+
+/// Convert a 16-entry `.idx` RGB palette to BT.601 limited-range `YCbCr`.
+pub fn palette_rgb_to_ycbcr(pal: [Rgb; 16]) -> [YCbCr; 16] {
+    let z: YCbCr = YCbCr { y: 16u8, cb: 128u8, cr: 128u8 }
+    let out: [YCbCr; 16] = [z; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = rgb_to_ycbcr_bt601(pal[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Convert a 16-entry DVD IFO BT.601 `YCbCr` palette to `.idx` RGB.
+pub fn palette_ycbcr_to_rgb(pal: [YCbCr; 16]) -> [Rgb; 16] {
+    let z: Rgb = Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    let out: [Rgb; 16] = [z; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = ycbcr_bt601_to_rgb(pal[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Zero-allocation timestamp/filepos index entry yielded by `IdxEntryIter`.
+@derive(Copy, Eq, Show)
+pub struct IdxEntry {
+    /// Presentation timestamp in milliseconds (including `time offset` and cumulative `delay`).
+    pub timestamp_ms: i64
+    /// Raw timestamp in milliseconds prior to `time offset` / `delay` adjustments.
+    pub raw_timestamp_ms: i64
+    /// Byte offset of the corresponding MPEG-2 PS pack inside the `.sub` file.
+    pub filepos: u64
+    /// Track index from the active `id: <lang>, index: <n>` directive.
+    pub track_index: u16
+    /// Inline ASCII language tag bytes (e.g. `"en"`, `"pt"`, `"de"`), length `lang_len <= 8`.
+    pub lang: [u8; 8]
+    /// Number of valid ASCII bytes in `lang`.
+    pub lang_len: u8
+}
+
+/// Compare the entry's inline language code against an ASCII byte slice (e.g. `b"en"`).
+pub fn IdxEntry.lang_equals(e: IdxEntry, want: [u8]) -> bool {
+    let n: u64 = e.lang_len.to_u64()
+    if n != want.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(e.lang[i]) != ascii_lower(want[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Owned `.idx` language track with all its `timestamp`/`filepos` entries.
+@derive(Eq)
+pub struct IdxTrack {
+    pub lang: str
+    pub index: u16
+    pub alt: Option<str>
+    pub entries: Vec<IdxEntry>
+}
+
+/// Complete owned `.idx` index (global header + all tracks).
+@derive(Eq)
+pub struct IdxIndex {
+    pub header: IdxHeader
+    pub tracks: Vec<IdxTrack>
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc ASCII Slice Parsing Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Au8
+}
+
+@inline(always)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn trim_span(buf: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s: u64 = start
+    let e: u64 = end
+    while s < e && is_ws(buf[s]) {
+        s += 1u64
+    }
+    while e > s && is_ws(buf[e - 1u64]) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+priv fn eq_ascii_ci(buf: [u8], s: u64, e: u64, target: [u8]) -> bool {
+    if e - s != target.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < target.len() {
+        if ascii_lower(buf[s + i]) != ascii_lower(target[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn starts_with_ci(buf: [u8], s: u64, e: u64, prefix: [u8]) -> bool {
+    if e - s < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if ascii_lower(buf[s + i]) != ascii_lower(prefix[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn find_byte(buf: [u8], s: u64, e: u64, needle: u8) -> Option<u64> {
+    let i: u64 = s
+    while i < e {
+        if buf[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@inline(always)
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        .Some(b - 0x30u8)
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        .Some(b - 0x61u8 + 10u8)
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        .Some(b - 0x41u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_u8(buf: [u8], off: u64) -> u8 fails { SubtitleError } {
+    if off + 2u64 > buf.len() {
+        fail .InvalidHexValue
+    }
+    let .Some(hi) = hex_nibble(buf[off]) else { fail .InvalidHexValue }
+    let .Some(lo) = hex_nibble(buf[off + 1u64]) else { fail .InvalidHexValue }
+    (hi << 4u8) | lo
+}
+
+priv fn parse_hex_rgb(buf: [u8], s: u64, e: u64) -> Rgb fails { SubtitleError } {
+    let (ts, te) = trim_span(buf, s, e)
+    if te - ts != 6u64 {
+        fail .InvalidHexValue
+    }
+    let r: u8 = parse_hex_u8(buf, ts)?
+    let g: u8 = parse_hex_u8(buf, ts + 2u64)?
+    let b: u8 = parse_hex_u8(buf, ts + 4u64)?
+    Rgb { r, g, b }
+}
+
+priv fn parse_hex_u64_span(buf: [u8], s: u64, e: u64) -> u64 fails { SubtitleError } {
+    let (ts, te) = trim_span(buf, s, e)
+    let len: u64 = te - ts
+    if len == 0u64 || len > 16u64 {
+        fail .InvalidHexValue
+    }
+    let acc: u64 = 0u64
+    let i: u64 = ts
+    while i < te {
+        let .Some(d) = hex_nibble(buf[i]) else { fail .InvalidHexValue }
+        acc = (acc << 4u64) | d.to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+priv fn parse_dec_u64_span(buf: [u8], s: u64, e: u64) -> u64 fails { SubtitleError } {
+    let (ts, te) = trim_span(buf, s, e)
+    if te <= ts {
+        fail .InvalidTimestamp
+    }
+    let acc: u64 = 0u64
+    let i: u64 = ts
+    while i < te {
+        let b: u8 = buf[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            fail .InvalidTimestamp
+        }
+        let d: u64 = (b - 0x30u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .IntegerOverflow
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}
+
+priv fn parse_dec_i64_span(buf: [u8], s: u64, e: u64) -> i64 fails { SubtitleError } {
+    let (ts, te) = trim_span(buf, s, e)
+    if te <= ts {
+        fail .InvalidTimestamp
+    }
+    let neg: bool = false
+    let cur: u64 = ts
+    if buf[cur] == 0x2Du8 {
+        neg = true
+        cur += 1u64
+    } else if buf[cur] == 0x2Bu8 {
+        cur += 1u64
+    }
+    let mag: u64 = parse_dec_u64_span(buf, cur, te)?
+    if mag > 9_000_000_000_000_000_000u64 {
+        fail .IntegerOverflow
+    }
+    if neg {
+        -(mag.to_i64())
+    } else {
+        mag.to_i64()
+    }
+}
+
+/// Parse a VobSub `.idx` timestamp `[+-]HH:MM:SS:mmm` (or signed milliseconds if no `:`)
+/// into signed milliseconds with zero heap allocations.
+pub fn parse_idx_timestamp_ms(buf: [u8]) -> i64 fails { SubtitleError } {
+    parse_idx_timestamp_span(buf, 0u64, buf.len())?
+}
+
+priv fn parse_idx_timestamp_span(buf: [u8], s: u64, e: u64) -> i64 fails { SubtitleError } {
+    let (ts, te) = trim_span(buf, s, e)
+    if te <= ts {
+        fail .InvalidTimestamp
+    }
+    let neg: bool = false
+    let cur: u64 = ts
+    if buf[cur] == 0x2Du8 {
+        neg = true
+        cur += 1u64
+    } else if buf[cur] == 0x2Bu8 {
+        cur += 1u64
+    }
+    let c1_opt: Option<u64> = find_byte(buf, cur, te, 0x3Au8)
+    let .Some(c1) = c1_opt else {
+        let mag: u64 = parse_dec_u64_span(buf, cur, te)?
+        if mag > 9_000_000_000_000_000_000u64 {
+            fail .IntegerOverflow
+        }
+        return if neg { -(mag.to_i64()) } else { mag.to_i64() }
+    }
+    let .Some(c2) = find_byte(buf, c1 + 1u64, te, 0x3Au8) else { fail .InvalidTimestamp }
+    let .Some(c3) = find_byte(buf, c2 + 1u64, te, 0x3Au8) else { fail .InvalidTimestamp }
+    let hh: u64 = parse_dec_u64_span(buf, cur, c1)?
+    let mm: u64 = parse_dec_u64_span(buf, c1 + 1u64, c2)?
+    let ss: u64 = parse_dec_u64_span(buf, c2 + 1u64, c3)?
+    let ms: u64 = parse_dec_u64_span(buf, c3 + 1u64, te)?
+    if mm >= 60u64 || ss >= 60u64 || ms >= 1000u64 || hh > 100_000u64 {
+        fail .InvalidTimestamp
+    }
+    let total: u64 = ((hh * 60u64 + mm) * 60u64 + ss) * 1000u64 + ms
+    if neg {
+        -(total.to_i64())
+    } else {
+        total.to_i64()
+    }
+}
+
+priv fn parse_palette_span(buf: [u8], s: u64, e: u64) -> [Rgb; 16] fails { SubtitleError } {
+    let z: Rgb = Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    let pal: [Rgb; 16] = [z; 16]
+    let idx: u64 = 0u64
+    let cur: u64 = s
+    while cur <= e {
+        let comma_opt: Option<u64> = find_byte(buf, cur, e, 0x2Cu8)
+        let part_end: u64 = match comma_opt {
+            .Some(c) => c,
+            .None => e,
+        }
+        if idx >= 16u64 {
+            fail .InvalidPaletteLength { found: idx + 1u64 }
+        }
+        pal[idx] = parse_hex_rgb(buf, cur, part_end)?
+        idx += 1u64
+        match comma_opt {
+            .Some(c) => { cur = c + 1u64 },
+            .None => { break },
+        }
+    }
+    if idx != 16u64 {
+        fail .InvalidPaletteLength { found: idx }
+    }
+    pal
+}
+
+priv fn parse_percent_u16(buf: [u8], s: u64, e: u64, line_no: u64) -> u16 fails { SubtitleError } {
+    let (ts, te) = trim_span(buf, s, e)
+    let end_num: u64 = if te > ts && buf[te - 1u64] == 0x25u8 { te - 1u64 } else { te }
+    let v: u64 = parse_dec_u64_span(buf, ts, end_num) catch {
+        SubtitleError.InvalidTimestamp | SubtitleError.IntegerOverflow => {
+            fail .InvalidIdxLine { line: line_no }
+        }
+        _ => { fail .InvalidIdxLine { line: line_no } }
+    }
+    if v > 65535u64 {
+        fail .InvalidIdxLine { line: line_no }
+    }
+    v.to_u16()
+}
+
+priv fn parse_on_off(buf: [u8], s: u64, e: u64, line_no: u64) -> bool fails { SubtitleError } {
+    let (ts, te) = trim_span(buf, s, e)
+    let kw_on: [u8; 2] = [0x4Fu8, 0x4Eu8]
+    let kw_off: [u8; 3] = [0x4Fu8, 0x46u8, 0x46u8]
+    if eq_ascii_ci(buf, ts, te, kw_on) {
+        true
+    } else if eq_ascii_ci(buf, ts, te, kw_off) {
+        false
+    } else {
+        fail .InvalidIdxLine { line: line_no }
+    }
+}
+
+priv fn parse_align_span(buf: [u8], s: u64, e: u64, line_no: u64) -> AlignConfig fails { SubtitleError } {
+    let (ts, te) = trim_span(buf, s, e)
+    // Format: "OFF at LEFT TOP" or "ON at CENTER BOTTOM"
+    let enabled: bool = false
+    let cur: u64 = ts
+    let kw_on: [u8; 2] = [0x4Fu8, 0x4Eu8]
+    let kw_off: [u8; 3] = [0x4Fu8, 0x46u8, 0x46u8]
+    if starts_with_ci(buf, cur, te, kw_on) && (cur + 2u64 == te || is_ws(buf[cur + 2u64])) {
+        enabled = true
+        cur += 2u64
+    } else if starts_with_ci(buf, cur, te, kw_off) && (cur + 3u64 == te || is_ws(buf[cur + 3u64])) {
+        enabled = false
+        cur += 3u64
+    } else {
+        fail .InvalidIdxLine { line: line_no }
+    }
+    let horiz: AlignHoriz = .Left
+    let vert: AlignVert = .Top
+    // Skip whitespace and optional "at"
+    while cur < te && is_ws(buf[cur]) {
+        cur += 1u64
+    }
+    let kw_at: [u8; 2] = [0x61u8, 0x74u8]
+    if starts_with_ci(buf, cur, te, kw_at) && (cur + 2u64 < te && is_ws(buf[cur + 2u64])) {
+        cur += 2u64
+        while cur < te && is_ws(buf[cur]) {
+            cur += 1u64
+        }
+        // Horizontal token
+        let h_start: u64 = cur
+        while cur < te && !is_ws(buf[cur]) {
+            cur += 1u64
+        }
+        let kw_left: [u8; 4] = [0x4Cu8, 0x45u8, 0x46u8, 0x54u8]
+        let kw_center: [u8; 6] = [0x43u8, 0x45u8, 0x4Eu8, 0x54u8, 0x45u8, 0x52u8]
+        let kw_right: [u8; 5] = [0x52u8, 0x49u8, 0x47u8, 0x48u8, 0x54u8]
+        if eq_ascii_ci(buf, h_start, cur, kw_left) {
+            horiz = .Left
+        } else if eq_ascii_ci(buf, h_start, cur, kw_center) {
+            horiz = .Center
+        } else if eq_ascii_ci(buf, h_start, cur, kw_right) {
+            horiz = .Right
+        } else {
+            fail .InvalidIdxLine { line: line_no }
+        }
+        while cur < te && is_ws(buf[cur]) {
+            cur += 1u64
+        }
+        let v_start: u64 = cur
+        while cur < te && !is_ws(buf[cur]) {
+            cur += 1u64
+        }
+        let kw_top: [u8; 3] = [0x54u8, 0x4Fu8, 0x50u8]
+        let kw_middle: [u8; 6] = [0x4Du8, 0x49u8, 0x44u8, 0x44u8, 0x4Cu8, 0x45u8]
+        let kw_bottom: [u8; 6] = [0x42u8, 0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8, 0x4Du8]
+        if eq_ascii_ci(buf, v_start, cur, kw_top) {
+            vert = .Top
+        } else if eq_ascii_ci(buf, v_start, cur, kw_middle) {
+            vert = .Middle
+        } else if eq_ascii_ci(buf, v_start, cur, kw_bottom) {
+            vert = .Bottom
+        } else {
+            fail .InvalidIdxLine { line: line_no }
+        }
+    }
+    AlignConfig { enabled, horiz, vert }
+}
+
+priv fn parse_custom_colors_span(buf: [u8], s: u64, e: u64, line_no: u64) -> CustomColors fails { SubtitleError } {
+    // Format: "OFF, tridx: 1000, colors: 000000, 444444, 888888, cccccc"
+    let cc: CustomColors = CustomColors.default_val()
+    let .Some(c1) = find_byte(buf, s, e, 0x2Cu8) else {
+        cc.enabled = parse_on_off(buf, s, e, line_no)?
+        return cc
+    }
+    cc.enabled = parse_on_off(buf, s, c1, line_no)?
+    let .Some(c2) = find_byte(buf, c1 + 1u64, e, 0x2Cu8) else {
+        fail .InvalidIdxLine { line: line_no }
+    }
+    let (tr_s, tr_e) = trim_span(buf, c1 + 1u64, c2)
+    let kw_tridx: [u8; 6] = [0x74u8, 0x72u8, 0x69u8, 0x64u8, 0x78u8, 0x3Au8]
+    if !starts_with_ci(buf, tr_s, tr_e, kw_tridx) {
+        fail .InvalidIdxLine { line: line_no }
+    }
+    let (bits_s, bits_e) = trim_span(buf, tr_s + 6u64, tr_e)
+    if bits_e - bits_s != 4u64 {
+        fail .InvalidIdxLine { line: line_no }
+    }
+    let bi: u64 = 0u64
+    while bi < 4u64 {
+        let ch: u8 = buf[bits_s + bi]
+        if ch == 0x31u8 {
+            cc.tridx[bi] = true
+        } else if ch == 0x30u8 {
+            cc.tridx[bi] = false
+        } else {
+            fail .InvalidIdxLine { line: line_no }
+        }
+        bi += 1u64
+    }
+    let (col_s, col_e) = trim_span(buf, c2 + 1u64, e)
+    let kw_colors: [u8; 7] = [0x63u8, 0x6Fu8, 0x6Cu8, 0x6Fu8, 0x72u8, 0x73u8, 0x3Au8]
+    if !starts_with_ci(buf, col_s, col_e, kw_colors) {
+        fail .InvalidIdxLine { line: line_no }
+    }
+    let cur: u64 = col_s + 7u64
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let comma_opt: Option<u64> = find_byte(buf, cur, col_e, 0x2Cu8)
+        let part_end: u64 = match comma_opt {
+            .Some(c) => c,
+            .None => col_e,
+        }
+        cc.colors[ci] = parse_hex_rgb(buf, cur, part_end)?
+        ci += 1u64
+        match comma_opt {
+            .Some(c) => { cur = c + 1u64 },
+            .None => {
+                if ci < 4u64 {
+                    fail .InvalidIdxLine { line: line_no }
+                }
+            },
+        }
+    }
+    cc
+}
+
+/// Apply one `.idx` header key/value directive into `hdr`. Returns `true` if recognized.
+priv fn apply_header_directive(
+    buf: [u8],
+    ks: u64,
+    ke: u64,
+    vs: u64,
+    ve: u64,
+    line_no: u64,
+    mut hdr: IdxHeader,
+) -> bool fails { SubtitleError } {
+    let k_size: [u8; 4] = [0x73u8, 0x69u8, 0x7Au8, 0x65u8]
+    let k_org: [u8; 3] = [0x6Fu8, 0x72u8, 0x67u8]
+    let k_scale: [u8; 5] = [0x73u8, 0x63u8, 0x61u8, 0x6Cu8, 0x65u8]
+    let k_alpha: [u8; 5] = [0x61u8, 0x6Cu8, 0x70u8, 0x68u8, 0x61u8]
+    let k_smooth: [u8; 6] = [0x73u8, 0x6Du8, 0x6Fu8, 0x6Fu8, 0x74u8, 0x68u8]
+    let k_smoothing: [u8; 9] = [0x73u8, 0x6Du8, 0x6Fu8, 0x6Fu8, 0x74u8, 0x68u8, 0x69u8, 0x6Eu8, 0x67u8]
+    let k_fade: [u8; 10] = [0x66u8, 0x61u8, 0x64u8, 0x65u8, 0x69u8, 0x6Eu8, 0x2Fu8, 0x6Fu8, 0x75u8, 0x74u8]
+    let k_align: [u8; 5] = [0x61u8, 0x6Cu8, 0x69u8, 0x67u8, 0x6Eu8]
+    let k_toff: [u8; 11] = [0x74u8, 0x69u8, 0x6Du8, 0x65u8, 0x20u8, 0x6Fu8, 0x66u8, 0x66u8, 0x73u8, 0x65u8, 0x74u8]
+    let k_forced: [u8; 11] = [0x66u8, 0x6Fu8, 0x72u8, 0x63u8, 0x65u8, 0x64u8, 0x20u8, 0x73u8, 0x75u8, 0x62u8, 0x73u8]
+    let k_palette: [u8; 7] = [0x70u8, 0x61u8, 0x6Cu8, 0x65u8, 0x74u8, 0x74u8, 0x65u8]
+    let k_custom: [u8; 13] = [0x63u8, 0x75u8, 0x73u8, 0x74u8, 0x6Fu8, 0x6Du8, 0x20u8, 0x63u8, 0x6Fu8, 0x6Cu8, 0x6Fu8, 0x72u8, 0x73u8]
+    let k_langidx: [u8; 7] = [0x6Cu8, 0x61u8, 0x6Eu8, 0x67u8, 0x69u8, 0x64u8, 0x78u8]
+
+    if eq_ascii_ci(buf, ks, ke, k_size) {
+        let sep_opt: Option<u64> = match find_byte(buf, vs, ve, 0x78u8) {
+            .Some(p) => .Some(p),
+            .None => find_byte(buf, vs, ve, 0x58u8),
+        }
+        let .Some(sep) = sep_opt else { fail .InvalidIdxLine { line: line_no } }
+        let w: u64 = parse_dec_u64_span(buf, vs, sep)?
+        let h: u64 = parse_dec_u64_span(buf, sep + 1u64, ve)?
+        if w > 65535u64 || h > 65535u64 {
+            fail .InvalidIdxLine { line: line_no }
+        }
+        hdr.size_width = w.to_u16()
+        hdr.size_height = h.to_u16()
+        return true
+    }
+    if eq_ascii_ci(buf, ks, ke, k_org) {
+        let .Some(c) = find_byte(buf, vs, ve, 0x2Cu8) else { fail .InvalidIdxLine { line: line_no } }
+        let ox: i64 = parse_dec_i64_span(buf, vs, c)?
+        let oy: i64 = parse_dec_i64_span(buf, c + 1u64, ve)?
+        hdr.org_x = ox.to_i32()
+        hdr.org_y = oy.to_i32()
+        return true
+    }
+    if eq_ascii_ci(buf, ks, ke, k_scale) {
+        let .Some(c) = find_byte(buf, vs, ve, 0x2Cu8) else { fail .InvalidIdxLine { line: line_no } }
+        hdr.scale_x = parse_percent_u16(buf, vs, c, line_no)?
+        hdr.scale_y = parse_percent_u16(buf, c + 1u64, ve, line_no)?
+        return true
+    }
+    if eq_ascii_ci(buf, ks, ke, k_alpha) {
+        hdr.alpha_percent = parse_percent_u16(buf, vs, ve, line_no)?
+        return true
+    }
+    if eq_ascii_ci(buf, ks, ke, k_smooth) || eq_ascii_ci(buf, ks, ke, k_smoothing) {
+        let (ts, te) = trim_span(buf, vs, ve)
+        let kw_on: [u8; 2] = [0x4Fu8, 0x4Eu8]
+        let kw_off: [u8; 3] = [0x4Fu8, 0x46u8, 0x46u8]
+        let kw_old: [u8; 3] = [0x4Fu8, 0x4Cu8, 0x44u8]
+        if eq_ascii_ci(buf, ts, te, kw_on) {
+            hdr.smoothing = .On
+        } else if eq_ascii_ci(buf, ts, te, kw_off) {
+            hdr.smoothing = .Off
+        } else if eq_ascii_ci(buf, ts, te, kw_old) {
+            hdr.smoothing = .Old
+        } else {
+            fail .InvalidIdxLine { line: line_no }
+        }
+        return true
+    }
+    if eq_ascii_ci(buf, ks, ke, k_fade) {
+        let .Some(c) = find_byte(buf, vs, ve, 0x2Cu8) else { fail .InvalidIdxLine { line: line_no } }
+        let fi: u64 = parse_dec_u64_span(buf, vs, c)?
+        let fo: u64 = parse_dec_u64_span(buf, c + 1u64, ve)?
+        if fi > 4_294_967_295u64 || fo > 4_294_967_295u64 {
+            fail .InvalidIdxLine { line: line_no }
+        }
+        hdr.fade_in_ms = fi.to_u32()
+        hdr.fade_out_ms = fo.to_u32()
+        return true
+    }
+    if eq_ascii_ci(buf, ks, ke, k_align) {
+        hdr.align = parse_align_span(buf, vs, ve, line_no)?
+        return true
+    }
+    if eq_ascii_ci(buf, ks, ke, k_toff) {
+        hdr.time_offset_ms = parse_idx_timestamp_span(buf, vs, ve)?
+        return true
+    }
+    if eq_ascii_ci(buf, ks, ke, k_forced) {
+        hdr.forced_subs = parse_on_off(buf, vs, ve, line_no)?
+        return true
+    }
+    if eq_ascii_ci(buf, ks, ke, k_palette) {
+        hdr.palette = parse_palette_span(buf, vs, ve)?
+        hdr.has_palette = true
+        return true
+    }
+    if eq_ascii_ci(buf, ks, ke, k_custom) {
+        hdr.custom_colors = parse_custom_colors_span(buf, vs, ve, line_no)?
+        return true
+    }
+    if eq_ascii_ci(buf, ks, ke, k_langidx) {
+        let li: u64 = parse_dec_u64_span(buf, vs, ve)?
+        if li > 65535u64 {
+            fail .InvalidIdxLine { line: line_no }
+        }
+        hdr.lang_idx = li.to_u16()
+        return true
+    }
+    false
+}
+
+/// Parse the global header directives of a VobSub `.idx` byte slice with zero heap allocations.
+pub fn parse_idx_header(data: [u8]) -> IdxHeader fails { SubtitleError } {
+    let hdr: IdxHeader = IdxHeader.default_val()
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    let line_no: u64 = 0u64
+    while pos < n {
+        line_no += 1u64
+        let line_start: u64 = pos
+        let line_end: u64 = match find_byte(data, pos, n, 0x0Au8) {
+            .Some(nl) => {
+                pos = nl + 1u64
+                nl
+            }
+            .None => {
+                pos = n
+                n
+            }
+        }
+        let (ls, le) = trim_span(data, line_start, line_end)
+        if ls >= le || data[ls] == 0x23u8 {
+            continue
+        }
+        let .Some(colon) = find_byte(data, ls, le, 0x3Au8) else {
+            continue
+        }
+        let (ks, ke) = trim_span(data, ls, colon)
+        let (vs, ve) = trim_span(data, colon + 1u64, le)
+        let _ = apply_header_directive(data, ks, ke, vs, ve, line_no, mut hdr)?
+    }
+    hdr
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Streaming `IdxEntryIter`
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming iterator over `timestamp: ..., filepos: ...` entries
+/// in a VobSub `.idx` byte buffer (`@derive(Copy)`, proven `@budget(max_heap_allocs: 0)`).
+///
+/// Tracks `time offset:`, active `id: <lang>, index: <n>`, and cumulative `delay:` lines.
+@derive(Copy, Eq)
+pub struct IdxEntryIter {
+    pub data: [u8]
+    pub pos: u64
+    pub line_no: u64
+    pub current_track: u16
+    pub current_lang: [u8; 8]
+    pub current_lang_len: u8
+    pub base_offset_ms: i64
+    pub cumulative_delay_ms: i64
+}
+
+/// Create a zero-allocation `IdxEntryIter` over `.idx` UTF-8/ASCII bytes.
+@inline(always)
+pub fn IdxEntryIter.new(data: [u8]) -> IdxEntryIter from { data } {
+    IdxEntryIter {
+        data,
+        pos: 0u64,
+        line_no: 0u64,
+        current_track: 0u16,
+        current_lang: [0u8; 8],
+        current_lang_len: 0u8,
+        base_offset_ms: 0i64,
+        cumulative_delay_ms: 0i64,
+    }
+}
+
+/// Yield the next `IdxEntry` in the `.idx` stream, or `.None` at EOF. Zero heap allocations.
+pub fn IdxEntryIter.next(mut it: IdxEntryIter) -> Option<IdxEntry> fails { SubtitleError } {
+    let n: u64 = it.data.len()
+    let k_toff: [u8; 11] = [0x74u8, 0x69u8, 0x6Du8, 0x65u8, 0x20u8, 0x6Fu8, 0x66u8, 0x66u8, 0x73u8, 0x65u8, 0x74u8]
+    let k_id: [u8; 2] = [0x69u8, 0x64u8]
+    let k_delay: [u8; 5] = [0x64u8, 0x65u8, 0x6Cu8, 0x61u8, 0x79u8]
+    let k_ts: [u8; 9] = [0x74u8, 0x69u8, 0x6Du8, 0x65u8, 0x73u8, 0x74u8, 0x61u8, 0x6Du8, 0x70u8]
+    let k_index: [u8; 6] = [0x69u8, 0x6Eu8, 0x64u8, 0x65u8, 0x78u8, 0x3Au8]
+    let k_filepos: [u8; 8] = [0x66u8, 0x69u8, 0x6Cu8, 0x65u8, 0x70u8, 0x6Fu8, 0x73u8, 0x3Au8]
+
+    while it.pos < n {
+        it.line_no += 1u64
+        let line_start: u64 = it.pos
+        let line_end: u64 = match find_byte(it.data, it.pos, n, 0x0Au8) {
+            .Some(nl) => {
+                it.pos = nl + 1u64
+                nl
+            }
+            .None => {
+                it.pos = n
+                n
+            }
+        }
+        let (ls, le) = trim_span(it.data, line_start, line_end)
+        if ls >= le || it.data[ls] == 0x23u8 {
+            continue
+        }
+        let .Some(colon) = find_byte(it.data, ls, le, 0x3Au8) else {
+            continue
+        }
+        let (ks, ke) = trim_span(it.data, ls, colon)
+        let (vs, ve) = trim_span(it.data, colon + 1u64, le)
+
+        if eq_ascii_ci(it.data, ks, ke, k_toff) {
+            it.base_offset_ms = parse_idx_timestamp_span(it.data, vs, ve)?
+            continue
+        }
+        if eq_ascii_ci(it.data, ks, ke, k_id) {
+            let .Some(comma) = find_byte(it.data, vs, ve, 0x2Cu8) else {
+                fail .InvalidIdxLine { line: it.line_no }
+            }
+            let (lang_s, lang_e) = trim_span(it.data, vs, comma)
+            let lang_buf: [u8; 8] = [0u8; 8]
+            let llen: u64 = if lang_e - lang_s > 8u64 { 8u64 } else { lang_e - lang_s }
+            let li: u64 = 0u64
+            while li < llen {
+                lang_buf[li] = it.data[lang_s + li]
+                li += 1u64
+            }
+            let (idx_s, idx_e) = trim_span(it.data, comma + 1u64, ve)
+            if !starts_with_ci(it.data, idx_s, idx_e, k_index) {
+                fail .InvalidIdxLine { line: it.line_no }
+            }
+            let trk: u64 = parse_dec_u64_span(it.data, idx_s + 6u64, idx_e)?
+            if trk > 65535u64 {
+                fail .InvalidIdxLine { line: it.line_no }
+            }
+            it.current_lang = lang_buf
+            it.current_lang_len = llen.to_u8()
+            it.current_track = trk.to_u16()
+            it.cumulative_delay_ms = 0i64
+            continue
+        }
+        if eq_ascii_ci(it.data, ks, ke, k_delay) {
+            let d: i64 = parse_idx_timestamp_span(it.data, vs, ve)?
+            it.cumulative_delay_ms += d
+            continue
+        }
+        if eq_ascii_ci(it.data, ks, ke, k_ts) {
+            let .Some(comma) = find_byte(it.data, vs, ve, 0x2Cu8) else {
+                fail .InvalidIdxLine { line: it.line_no }
+            }
+            let raw_ms: i64 = parse_idx_timestamp_span(it.data, vs, comma)?
+            let (fp_s, fp_e) = trim_span(it.data, comma + 1u64, ve)
+            if !starts_with_ci(it.data, fp_s, fp_e, k_filepos) {
+                fail .InvalidIdxLine { line: it.line_no }
+            }
+            let filepos: u64 = parse_hex_u64_span(it.data, fp_s + 8u64, fp_e)?
+            let effective_ms: i64 = raw_ms + it.base_offset_ms + it.cumulative_delay_ms
+            return .Some(IdxEntry {
+                timestamp_ms: effective_ms,
+                raw_timestamp_ms: raw_ms,
+                filepos,
+                track_index: it.current_track,
+                lang: it.current_lang,
+                lang_len: it.current_lang_len,
+            })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Owned `IdxIndex` Parser
+// ---------------------------------------------------------------------------
+
+priv fn ascii_slice_to_str(buf: [u8], s: u64, e: u64) -> str fails { SubtitleError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(e - s)
+    let i: u64 = s
+    while i < e {
+        b.push_byte(buf[i])
+        i += 1u64
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => { fail .InvalidIdxLine { line: 0u64 } }
+    }
+}
+
+/// Parse a complete VobSub `.idx` byte slice into an owned `IdxIndex`
+/// containing the `IdxHeader` and every language `IdxTrack`.
+pub fn parse_idx(data: [u8]) -> IdxIndex fails { SubtitleError } {
+    let hdr: IdxHeader = IdxHeader.default_val()
+    let tracks: Vec<IdxTrack> = Vec.new<IdxTrack>()
+    let cur_lang_buf: [u8; 8] = [0u8; 8]
+    let cur_lang_len: u8 = 0u8
+    let cur_track_idx: u16 = 0u16
+    let cur_delay_ms: i64 = 0i64
+    let has_track: bool = false
+
+    let k_id: [u8; 2] = [0x69u8, 0x64u8]
+    let k_alt: [u8; 3] = [0x61u8, 0x6Cu8, 0x74u8]
+    let k_delay: [u8; 5] = [0x64u8, 0x65u8, 0x6Cu8, 0x61u8, 0x79u8]
+    let k_ts: [u8; 9] = [0x74u8, 0x69u8, 0x6Du8, 0x65u8, 0x73u8, 0x74u8, 0x61u8, 0x6Du8, 0x70u8]
+    let k_index: [u8; 6] = [0x69u8, 0x6Eu8, 0x64u8, 0x65u8, 0x78u8, 0x3Au8]
+    let k_filepos: [u8; 8] = [0x66u8, 0x69u8, 0x6Cu8, 0x65u8, 0x70u8, 0x6Fu8, 0x73u8, 0x3Au8]
+
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    let line_no: u64 = 0u64
+
+    while pos < n {
+        line_no += 1u64
+        let line_start: u64 = pos
+        let line_end: u64 = match find_byte(data, pos, n, 0x0Au8) {
+            .Some(nl) => {
+                pos = nl + 1u64
+                nl
+            }
+            .None => {
+                pos = n
+                n
+            }
+        }
+        let (ls, le) = trim_span(data, line_start, line_end)
+        if ls >= le || data[ls] == 0x23u8 {
+            continue
+        }
+        let .Some(colon) = find_byte(data, ls, le, 0x3Au8) else {
+            continue
+        }
+        let (ks, ke) = trim_span(data, ls, colon)
+        let (vs, ve) = trim_span(data, colon + 1u64, le)
+
+        if apply_header_directive(data, ks, ke, vs, ve, line_no, mut hdr)? {
+            continue
+        }
+        if eq_ascii_ci(data, ks, ke, k_id) {
+            let .Some(comma) = find_byte(data, vs, ve, 0x2Cu8) else {
+                fail .InvalidIdxLine { line: line_no }
+            }
+            let (lang_s, lang_e) = trim_span(data, vs, comma)
+            let lang_str: str = ascii_slice_to_str(data, lang_s, lang_e)?
+            cur_lang_buf = [0u8; 8]
+            let llen: u64 = if lang_e - lang_s > 8u64 { 8u64 } else { lang_e - lang_s }
+            let li: u64 = 0u64
+            while li < llen {
+                cur_lang_buf[li] = data[lang_s + li]
+                li += 1u64
+            }
+            cur_lang_len = llen.to_u8()
+            let (idx_s, idx_e) = trim_span(data, comma + 1u64, ve)
+            if !starts_with_ci(data, idx_s, idx_e, k_index) {
+                fail .InvalidIdxLine { line: line_no }
+            }
+            let trk: u64 = parse_dec_u64_span(data, idx_s + 6u64, idx_e)?
+            if trk > 65535u64 {
+                fail .InvalidIdxLine { line: line_no }
+            }
+            cur_track_idx = trk.to_u16()
+            cur_delay_ms = 0i64
+            has_track = true
+            tracks.push(IdxTrack {
+                lang: lang_str,
+                index: cur_track_idx,
+                alt: .None,
+                entries: Vec.new<IdxEntry>(),
+            })
+            continue
+        }
+        if eq_ascii_ci(data, ks, ke, k_alt) {
+            if has_track && tracks.len() > 0u64 {
+                let alt_s: str = ascii_slice_to_str(data, vs, ve)?
+                let last_idx: u64 = tracks.len() - 1u64
+                tracks[last_idx].alt = .Some(alt_s)
+            }
+            continue
+        }
+        if eq_ascii_ci(data, ks, ke, k_delay) {
+            cur_delay_ms += parse_idx_timestamp_span(data, vs, ve)?
+            continue
+        }
+        if eq_ascii_ci(data, ks, ke, k_ts) {
+            let .Some(comma) = find_byte(data, vs, ve, 0x2Cu8) else {
+                fail .InvalidIdxLine { line: line_no }
+            }
+            let raw_ms: i64 = parse_idx_timestamp_span(data, vs, comma)?
+            let (fp_s, fp_e) = trim_span(data, comma + 1u64, ve)
+            if !starts_with_ci(data, fp_s, fp_e, k_filepos) {
+                fail .InvalidIdxLine { line: line_no }
+            }
+            let filepos: u64 = parse_hex_u64_span(data, fp_s + 8u64, fp_e)?
+            if !has_track {
+                has_track = true
+                tracks.push(IdxTrack {
+                    lang: "und",
+                    index: 0u16,
+                    alt: .None,
+                    entries: Vec.new<IdxEntry>(),
+                })
+            }
+            let last_idx: u64 = tracks.len() - 1u64
+            tracks[last_idx].entries.push(IdxEntry {
+                timestamp_ms: raw_ms + hdr.time_offset_ms + cur_delay_ms,
+                raw_timestamp_ms: raw_ms,
+                filepos,
+                track_index: cur_track_idx,
+                lang: cur_lang_buf,
+                lang_len: cur_lang_len,
+            })
+            continue
+        }
+    }
+
+    if !hdr.has_palette {
+        fail .MissingPalette
+    }
+    IdxIndex { header: hdr, tracks }
+}
+
+/// Convenience wrapper parsing a `.idx` document directly from a UTF-8 `str`.
+pub fn parse_idx_str(text: str) -> IdxIndex fails { SubtitleError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    parse_idx(bytes.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Canonical VobSub `.idx` Writer (`IdxWriter`)
+// ---------------------------------------------------------------------------
+
+priv fn push_hex_digit_lower(mut b: std.bytes.Bytes, v: u8) {
+    let d: u8 = v & 0x0Fu8
+    let ch: u8 = if d < 10u8 { 0x30u8 + d } else { 0x61u8 + (d - 10u8) }
+    b.push_byte(ch)
+}
+
+priv fn push_hex_u8(mut b: std.bytes.Bytes, v: u8) {
+    push_hex_digit_lower(mut b, v >> 4u8)
+    push_hex_digit_lower(mut b, v & 0x0Fu8)
+}
+
+priv fn push_hex_rgb(mut b: std.bytes.Bytes, c: Rgb) {
+    push_hex_u8(mut b, c.r)
+    push_hex_u8(mut b, c.g)
+    push_hex_u8(mut b, c.b)
+}
+
+priv fn push_hex_u36(mut b: std.bytes.Bytes, v: u64) {
+    let shift: u64 = 32u64
+    loop {
+        let nib: u8 = ((v >> shift) & 0x0Fu64).to_u8()
+        push_hex_digit_lower(mut b, nib)
+        if shift == 0u64 {
+            break
+        }
+        shift -= 4u64
+    }
+}
+
+priv fn push_dec_padded2(mut b: std.bytes.Bytes, v: u64) {
+    if v < 10u64 {
+        b.push_byte(0x30u8)
+    }
+    b.push_u64(v)
+}
+
+priv fn push_dec_padded3(mut b: std.bytes.Bytes, v: u64) {
+    if v < 100u64 {
+        b.push_byte(0x30u8)
+    }
+    if v < 10u64 {
+        b.push_byte(0x30u8)
+    }
+    b.push_u64(v)
+}
+
+/// Format signed milliseconds as `[+-]HH:MM:SS:mmm` into `Bytes`.
+pub fn write_idx_timestamp_ms(mut b: std.bytes.Bytes, ms_signed: i64) {
+    let mag: u64 = if ms_signed < 0i64 {
+        b.push_byte(0x2Du8)
+        (-ms_signed).to_u64()
+    } else {
+        ms_signed.to_u64()
+    }
+    let ms: u64 = mag % 1000u64
+    let total_s: u64 = mag / 1000u64
+    let ss: u64 = total_s % 60u64
+    let total_m: u64 = total_s / 60u64
+    let mm: u64 = total_m % 60u64
+    let hh: u64 = total_m / 60u64
+    push_dec_padded2(mut b, hh)
+    b.push_byte(0x3Au8)
+    push_dec_padded2(mut b, mm)
+    b.push_byte(0x3Au8)
+    push_dec_padded2(mut b, ss)
+    b.push_byte(0x3Au8)
+    push_dec_padded3(mut b, ms)
+}
+
+/// Canonical VobSub v7 `.idx` text writer over `std.bytes.Bytes`.
+pub struct IdxWriter {
+    pub buf: std.bytes.Bytes
+}
+
+/// Create a new `IdxWriter` initialized with the full VobSub v7 header from `hdr`.
+pub fn IdxWriter.new(hdr: IdxHeader) -> IdxWriter {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("# VobSub index file, v7 (do not modify this line!)\n")
+    b.push_str("size: ")
+    b.push_u64(hdr.size_width.to_u64())
+    b.push_str("x")
+    b.push_u64(hdr.size_height.to_u64())
+    b.push_str("\norg: ")
+    b.push_i64(hdr.org_x.to_i64())
+    b.push_str(", ")
+    b.push_i64(hdr.org_y.to_i64())
+    b.push_str("\nscale: ")
+    b.push_u64(hdr.scale_x.to_u64())
+    b.push_str("%, ")
+    b.push_u64(hdr.scale_y.to_u64())
+    b.push_str("%\nalpha: ")
+    b.push_u64(hdr.alpha_percent.to_u64())
+    b.push_str("%\nsmooth: ")
+    match hdr.smoothing {
+        .Off => b.push_str("OFF"),
+        .On => b.push_str("ON"),
+        .Old => b.push_str("OLD"),
+    }
+    b.push_str("\nfadein/out: ")
+    b.push_u64(hdr.fade_in_ms.to_u64())
+    b.push_str(", ")
+    b.push_u64(hdr.fade_out_ms.to_u64())
+    b.push_str("\nalign: ")
+    if hdr.align.enabled { b.push_str("ON at ") } else { b.push_str("OFF at ") }
+    match hdr.align.horiz {
+        .Left => b.push_str("LEFT "),
+        .Center => b.push_str("CENTER "),
+        .Right => b.push_str("RIGHT "),
+    }
+    match hdr.align.vert {
+        .Top => b.push_str("TOP"),
+        .Middle => b.push_str("MIDDLE"),
+        .Bottom => b.push_str("BOTTOM"),
+    }
+    b.push_str("\ntime offset: ")
+    b.push_i64(hdr.time_offset_ms)
+    b.push_str("\nforced subs: ")
+    if hdr.forced_subs { b.push_str("ON") } else { b.push_str("OFF") }
+    b.push_str("\npalette: ")
+    let pi: u64 = 0u64
+    while pi < 16u64 {
+        if pi > 0u64 {
+            b.push_str(", ")
+        }
+        push_hex_rgb(mut b, hdr.palette[pi])
+        pi += 1u64
+    }
+    b.push_str("\ncustom colors: ")
+    if hdr.custom_colors.enabled { b.push_str("ON, tridx: ") } else { b.push_str("OFF, tridx: ") }
+    let ti: u64 = 0u64
+    while ti < 4u64 {
+        b.push_byte(if hdr.custom_colors.tridx[ti] { 0x31u8 } else { 0x30u8 })
+        ti += 1u64
+    }
+    b.push_str(", colors: ")
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        if ci > 0u64 {
+            b.push_str(", ")
+        }
+        push_hex_rgb(mut b, hdr.custom_colors.colors[ci])
+        ci += 1u64
+    }
+    b.push_str("\nlangidx: ")
+    b.push_u64(hdr.lang_idx.to_u64())
+    b.push_byte(0x0Au8)
+    IdxWriter { buf: b }
+}
+
+/// Emit a track header (`id: <lang>, index: <index>`) and optional `alt:` line.
+pub fn IdxWriter.begin_track(mut w: IdxWriter, lang: str, index: u16, alt: Option<str>) {
+    w.buf.push_str("id: ")
+    w.buf.push_str(lang)
+    w.buf.push_str(", index: ")
+    w.buf.push_u64(index.to_u64())
+    w.buf.push_byte(0x0Au8)
+    if alt is .Some(name) {
+        w.buf.push_str("alt: ")
+        w.buf.push_str(name)
+        w.buf.push_byte(0x0Au8)
+    }
+}
+
+/// Emit a `delay: [+-]HH:MM:SS:mmm` directive.
+pub fn IdxWriter.write_delay(mut w: IdxWriter, delay_ms: i64) {
+    w.buf.push_str("delay: ")
+    write_idx_timestamp_ms(mut w.buf, delay_ms)
+    w.buf.push_byte(0x0Au8)
+}
+
+/// Emit a `timestamp: HH:MM:SS:mmm, filepos: XXXXXXXXX` entry.
+pub fn IdxWriter.add_entry(mut w: IdxWriter, timestamp_ms: i64, filepos: u64) {
+    w.buf.push_str("timestamp: ")
+    write_idx_timestamp_ms(mut w.buf, timestamp_ms)
+    w.buf.push_str(", filepos: ")
+    push_hex_u36(mut w.buf, filepos)
+    w.buf.push_byte(0x0Au8)
+}
+
+/// Finalize the `.idx` document into owned UTF-8 bytes.
+pub fn IdxWriter.finish(move w: IdxWriter) -> Vec<u8> {
+    w.buf.into_vec()
+}
+
+/// Finalize the `.idx` document into an owned UTF-8 `str`.
+pub fn IdxWriter.finish_str(move w: IdxWriter) -> str fails { SubtitleError } {
+    w.buf.to_str() catch {
+        std.Malformed { .. } => { fail .InvalidWriterInput }
+    }
+}

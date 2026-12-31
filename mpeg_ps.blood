@@ -1,0 +1,507 @@
+/// Zero-allocation MPEG-2 Program Stream (`0x00 0x00 0x01 0xBA`) & Private Stream 1
+/// PES (`0x00 0x00 0x01 0xBD`) demuxer and wire encoder for DVD VobSub `.sub` streams.
+///
+/// Decodes 33-bit 90 kHz SCR/PTS/DTS timestamps with strict ISO/IEC 13818-1 marker bit
+/// checks, validates PES header lengths and `substream_id` (`0x20..=0x3F` for DVD SPU),
+/// skips inter-pack padding/system headers gracefully, and yields zero-copy payload
+/// ranges (`PsPesIter`, `@budget(max_heap_allocs: 0)`).
+namespace vobsub_pgs
+
+/// MPEG-2 Program Stream Pack Header start code last byte (`0x00 0x00 0x01 0xBA`).
+pub const PS_PACK_START_CODE: u8 = 0xBAu8
+/// MPEG-2 System Header start code last byte (`0x00 0x00 0x01 0xBB`).
+pub const PS_SYSTEM_HEADER_CODE: u8 = 0xBBu8
+/// MPEG-2 Private Stream 1 PES start code last byte (`0x00 0x00 0x01 0xBD`).
+pub const PES_PRIVATE_STREAM_1: u8 = 0xBDu8
+/// MPEG-2 Padding Stream PES start code last byte (`0x00 0x00 0x01 0xBE`).
+pub const PES_PADDING_STREAM: u8 = 0xBEu8
+
+/// Maximum 33-bit MPEG-2 90 kHz clock value (`(1 << 33) - 1`).
+pub const MPEG_CLOCK_33_MASK: u64 = 0x1_FFFF_FFFFu64
+
+/// 33-bit 90 kHz MPEG-2 System Time Clock (`base_90k`) + 9-bit 27 MHz extension (`ext_27m`).
+@derive(Copy, Eq, Show)
+pub struct MpegClock {
+    pub base_90k: u64
+    pub ext_27m: u16
+}
+
+/// Construct an `MpegClock` from a 33-bit 90 kHz base tick count (`ext_27m = 0`).
+@inline(always)
+pub fn MpegClock.from_90k(base_90k: u64) -> MpegClock {
+    MpegClock { base_90k: base_90k & MPEG_CLOCK_33_MASK, ext_27m: 0u16 }
+}
+
+/// Construct an `MpegClock` from a 33-bit 90 kHz base and 9-bit 27 MHz extension (`0..300`).
+@inline(always)
+pub fn MpegClock.from_90k_ext(base_90k: u64, ext_27m: u16) -> MpegClock {
+    MpegClock { base_90k: base_90k & MPEG_CLOCK_33_MASK, ext_27m: ext_27m & 0x01FFu16 }
+}
+
+/// Convert clock to seconds (`f64`).
+@inline(always)
+pub fn MpegClock.to_seconds(c: MpegClock) -> f64 {
+    (c.base_90k.to_f64() + (c.ext_27m.to_f64() / 300.0f64)) / 90000.0f64
+}
+
+/// Convert clock base (`90 kHz`) to rounded integer milliseconds.
+@inline(always)
+pub fn MpegClock.to_ms(c: MpegClock) -> u64 {
+    (c.base_90k + 45u64) / 90u64
+}
+
+/// Parsed MPEG-2 Program Stream Pack Header (`0x00 0x00 0x01 0xBA`).
+@derive(Copy, Eq, Show)
+pub struct PsPackHeader {
+    pub scr: MpegClock
+    pub mux_rate: u32
+    pub stuffing_len: u8
+}
+
+/// Parsed MPEG-2 PES Private Stream 1 packet metadata + payload byte offsets into the `.sub` buffer.
+@derive(Copy, Eq, Show)
+pub struct PsPesPacket {
+    pub pack: PsPackHeader
+    pub file_offset: u64
+    pub scrambling: u8
+    pub priority: bool
+    pub data_alignment: bool
+    pub copyright: bool
+    pub original: bool
+    pub pts_90k: Option<u64>
+    pub dts_90k: Option<u64>
+    pub substream_id: u8
+    /// Start byte offset of the SPU payload chunk inside the `.sub` buffer.
+    pub payload_offset: u64
+    /// Byte length of the SPU payload chunk inside the `.sub` buffer.
+    pub payload_len: u64
+}
+
+/// Return the zero-copy SPU payload slice for this PES packet from the parent `.sub` buffer.
+@inline(always)
+pub fn PsPesPacket.payload(p: PsPesPacket, sub_data: [u8]) -> [u8] from { sub_data } {
+    sub_data[p.payload_offset..p.payload_offset + p.payload_len]
+}
+
+// ---------------------------------------------------------------------------
+// 33-bit Clock & PS / PES Header Parsing
+// ---------------------------------------------------------------------------
+
+/// Decode a 5-byte MPEG-2 PES PTS or DTS timestamp field verifying `prefix_nibble`
+/// (`0b0010` for PTS-only, `0b0011` for PTS with DTS, `0b0001` for DTS) and all 3 marker bits.
+pub fn decode_pes_clock_33(buf: [u8], off: u64, prefix_nibble: u8) -> u64 fails { SubtitleError } {
+    if off + 5u64 > buf.len() {
+        fail .Truncated { needed: off + 5u64, available: buf.len() }
+    }
+    let b0: u8 = buf[off]
+    let b1: u8 = buf[off + 1u64]
+    let b2: u8 = buf[off + 2u64]
+    let b3: u8 = buf[off + 3u64]
+    let b4: u8 = buf[off + 4u64]
+    if (b0 >> 4u8) != prefix_nibble {
+        fail .InvalidPesHeader
+    }
+    if (b0 & 0x01u8) != 0x01u8 || (b2 & 0x01u8) != 0x01u8 || (b4 & 0x01u8) != 0x01u8 {
+        fail .InvalidPesHeader
+    }
+    let hi: u64 = ((b0 >> 1u8) & 0x07u8).to_u64()
+    let mid: u64 = (b1.to_u64() << 7u64) | ((b2 >> 1u8).to_u64())
+    let lo: u64 = (b3.to_u64() << 7u64) | ((b4 >> 1u8).to_u64())
+    (hi << 30u64) | (mid << 15u64) | lo
+}
+
+/// Parse an MPEG-2 Program Stream Pack Header starting at `off` (`0x00 0x00 0x01 0xBA`).
+/// Returns `(PsPackHeader, next_offset)`.
+pub fn parse_ps_pack_header(buf: [u8], off: u64) -> (PsPackHeader, u64) fails { SubtitleError } {
+    let n: u64 = buf.len()
+    if off + 14u64 > n {
+        fail .Truncated { needed: off + 14u64, available: n }
+    }
+    if buf[off] != 0x00u8
+        || buf[off + 1u64] != 0x00u8
+        || buf[off + 2u64] != 0x01u8
+        || buf[off + 3u64] != PS_PACK_START_CODE
+    {
+        fail .InvalidPsHeader
+    }
+    let b4: u8 = buf[off + 4u64]
+    let b5: u8 = buf[off + 5u64]
+    let b6: u8 = buf[off + 6u64]
+    let b7: u8 = buf[off + 7u64]
+    let b8: u8 = buf[off + 8u64]
+    let b9: u8 = buf[off + 9u64]
+    let b10: u8 = buf[off + 10u64]
+    let b11: u8 = buf[off + 11u64]
+    let b12: u8 = buf[off + 12u64]
+    let b13: u8 = buf[off + 13u64]
+
+    // Bits: 01 | scr[32..30] | 1 | scr[29..28]
+    if (b4 & 0xC4u8) != 0x44u8 {
+        fail .InvalidPsHeader
+    }
+    // b6 bit 2 = marker(1), b8 bit 2 = marker(1), b9 bit 0 = marker(1)
+    if (b6 & 0x04u8) != 0x04u8 || (b8 & 0x04u8) != 0x04u8 || (b9 & 0x01u8) != 0x01u8 {
+        fail .InvalidPsHeader
+    }
+    // b12 bits 1..0 = marker(11)
+    if (b12 & 0x03u8) != 0x03u8 {
+        fail .InvalidPsHeader
+    }
+
+    let scr_hi: u64 = ((b4 >> 3u8) & 0x07u8).to_u64()
+    let scr_mid: u64 = ((b4 & 0x03u8).to_u64() << 13u64)
+        | (b5.to_u64() << 5u64)
+        | ((b6 >> 3u8).to_u64())
+    let scr_lo: u64 = ((b6 & 0x03u8).to_u64() << 13u64)
+        | (b7.to_u64() << 5u64)
+        | ((b8 >> 3u8).to_u64())
+    let scr_base: u64 = (scr_hi << 30u64) | (scr_mid << 15u64) | scr_lo
+    let scr_ext: u16 = (((b8 & 0x03u8).to_u16() << 7u16) | ((b9 >> 1u8).to_u16()))
+    let mux_rate: u32 = (b10.to_u32() << 14u32)
+        | (b11.to_u32() << 6u32)
+        | ((b12 >> 2u8).to_u32())
+    let stuffing_len: u8 = b13 & 0x07u8
+
+    let next_off: u64 = off + 14u64 + stuffing_len.to_u64()
+    if next_off > n {
+        fail .Truncated { needed: next_off, available: n }
+    }
+    (
+        PsPackHeader {
+            scr: MpegClock.from_90k_ext(scr_base, scr_ext),
+            mux_rate,
+            stuffing_len,
+        },
+        next_off,
+    )
+}
+
+/// Parse an MPEG-2 PES Private Stream 1 (`0x00 0x00 0x01 0xBD`) packet starting at `pes_off`.
+/// Returns `(PsPesPacket, next_offset)`.
+priv fn parse_pes_private1(
+    buf: [u8],
+    pack: PsPackHeader,
+    pack_offset: u64,
+    pes_off: u64,
+) -> (PsPesPacket, u64) fails { SubtitleError } {
+    let n: u64 = buf.len()
+    if pes_off + 6u64 > n {
+        fail .Truncated { needed: pes_off + 6u64, available: n }
+    }
+    if buf[pes_off] != 0x00u8
+        || buf[pes_off + 1u64] != 0x00u8
+        || buf[pes_off + 2u64] != 0x01u8
+        || buf[pes_off + 3u64] != PES_PRIVATE_STREAM_1
+    {
+        fail .InvalidPesHeader
+    }
+    let pes_len: u64 = read_u16_be(buf, pes_off + 4u64)?.to_u64()
+    let body_start: u64 = pes_off + 6u64
+    let packet_end: u64 = checked_add_u64(body_start, pes_len)?
+    if packet_end > n {
+        fail .Truncated { needed: packet_end, available: n }
+    }
+    // Need at least 3 PES extension bytes + 1 substream_id byte inside pes_len.
+    if pes_len < 4u64 {
+        fail .InvalidPesHeader
+    }
+    let h1: u8 = buf[body_start]
+    if (h1 & 0xC0u8) != 0x80u8 {
+        fail .InvalidPesHeader
+    }
+    let h2: u8 = buf[body_start + 1u64]
+    let hdr_data_len: u64 = buf[body_start + 2u64].to_u64()
+    let hdr_fields_start: u64 = body_start + 3u64
+    let substream_off: u64 = hdr_fields_start + hdr_data_len
+    if substream_off >= packet_end {
+        fail .InvalidPesHeader
+    }
+
+    let pts_dts_flags: u8 = (h2 >> 6u8) & 0x03u8
+    let pts_90k: Option<u64> = .None
+    let dts_90k: Option<u64> = .None
+    if pts_dts_flags == 0b00u8 {
+        // No timestamps.
+    } else if pts_dts_flags == 0b10u8 {
+        if hdr_data_len < 5u64 {
+            fail .InvalidPesHeader
+        }
+        pts_90k = .Some(decode_pes_clock_33(buf, hdr_fields_start, 0b0010u8)?)
+    } else if pts_dts_flags == 0b11u8 {
+        if hdr_data_len < 10u64 {
+            fail .InvalidPesHeader
+        }
+        pts_90k = .Some(decode_pes_clock_33(buf, hdr_fields_start, 0b0011u8)?)
+        dts_90k = .Some(decode_pes_clock_33(buf, hdr_fields_start + 5u64, 0b0001u8)?)
+    } else {
+        // 0b01 is forbidden by ISO/IEC 13818-1.
+        fail .InvalidPesHeader
+    }
+
+    let substream_id: u8 = buf[substream_off]
+    let payload_offset: u64 = substream_off + 1u64
+    let payload_len: u64 = packet_end - payload_offset
+
+    (
+        PsPesPacket {
+            pack,
+            file_offset: pack_offset,
+            scrambling: (h1 >> 4u8) & 0x03u8,
+            priority: (h1 & 0x08u8) != 0u8,
+            data_alignment: (h1 & 0x04u8) != 0u8,
+            copyright: (h1 & 0x02u8) != 0u8,
+            original: (h1 & 0x01u8) != 0u8,
+            pts_90k,
+            dts_90k,
+            substream_id,
+            payload_offset,
+            payload_len,
+        },
+        packet_end,
+    )
+}
+
+/// Fast forward scan for the 4-byte MPEG-2 Pack Header start code `0x00 0x00 0x01 0xBA`.
+///
+/// Uses an O(1) fast check at `from`, O(1) skipping of standard MPEG-2 Padding Streams
+/// (`0x00 0x00 0x01 0xBE`), and falls back to vectorized `std.bytes.find`.
+@inline
+priv fn find_ps_pack_start(buf: [u8], from: u64) -> Option<u64> {
+    let n: u64 = buf.len()
+    if n < 4u64 || from > n - 4u64 {
+        return .None
+    }
+    let pos: u64 = from
+    // O(1) fast skip of contiguous MPEG-2 Padding Streams (e.g. 2048-byte DVD sectors).
+    while pos + 6u64 <= n
+        && buf[pos] == 0x00u8
+        && buf[pos + 1u64] == 0x00u8
+        && buf[pos + 2u64] == 0x01u8
+        && buf[pos + 3u64] == PES_PADDING_STREAM
+    {
+        let pad_len: u64 = ((buf[pos + 4u64].to_u64() << 8u64) | buf[pos + 5u64].to_u64())
+        let after_pad: u64 = pos + 6u64 + pad_len
+        if after_pad > n {
+            break
+        }
+        pos = after_pad
+    }
+    // O(1) direct hit for back-to-back packs.
+    if pos + 4u64 <= n
+        && buf[pos] == 0x00u8
+        && buf[pos + 1u64] == 0x00u8
+        && buf[pos + 2u64] == 0x01u8
+        && buf[pos + 3u64] == PS_PACK_START_CODE
+    {
+        return .Some(pos)
+    }
+    if pos > n - 4u64 {
+        return .None
+    }
+    let needle: [u8; 4] = [0x00u8, 0x00u8, 0x01u8, PS_PACK_START_CODE]
+    let found: u64 = std.bytes.find(buf, pos, n, needle)
+    if found + 4u64 <= n {
+        .Some(found)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc MPEG-2 PS / PES Stream Iterator (`PsPesIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over MPEG-2 Program Stream Private Stream 1 PES packets
+/// in a `.sub` buffer (`@derive(Copy)`, `@budget(max_heap_allocs: 0)`).
+///
+/// Mirrors `vobsub::mpeg2::ps::PesPackets`: scans forward for `0x00 0x00 0x01 0xBA`
+/// pack headers, skips optional system headers (`0xBB`), padding (`0xBE`), and
+/// non-matching packs, and returns `Truncated` on truncated trailing packets.
+@derive(Copy, Eq)
+pub struct PsPesIter {
+    pub data: [u8]
+    pub pos: u64
+}
+
+@inline(always)
+pub fn PsPesIter.new(data: [u8]) -> PsPesIter from { data } {
+    PsPesIter { data, pos: 0u64 }
+}
+
+/// Advance to the next Private Stream 1 PES packet, or `.None` at EOF.
+pub fn PsPesIter.next(mut it: PsPesIter) -> Option<PsPesPacket> fails { SubtitleError } {
+    let n: u64 = it.data.len()
+    loop {
+        let .Some(start) = find_ps_pack_start(it.data, it.pos) else {
+            it.pos = n
+            return .None
+        }
+        // Parse PS pack header.
+        let pack_res: Result<(PsPackHeader, u64), SubtitleError> =
+            try parse_ps_pack_header(it.data, start)
+        let (pack, after_pack) = match pack_res {
+            .Ok(pair) => pair,
+            .Err(SubtitleError.Truncated { needed, available }) => {
+                it.pos = n
+                fail .Truncated { needed, available }
+            }
+            .Err(_) => {
+                it.pos = start + 4u64
+                continue
+            }
+        }
+
+        // Skip optional MPEG-2 System Header (`0x00 0x00 0x01 0xBB`) inside a pack.
+        let pes_off: u64 = after_pack
+        if pes_off + 6u64 <= n
+            && it.data[pes_off] == 0x00u8
+            && it.data[pes_off + 1u64] == 0x00u8
+            && it.data[pes_off + 2u64] == 0x01u8
+            && it.data[pes_off + 3u64] == PS_SYSTEM_HEADER_CODE
+        {
+            let sys_len: u64 = read_u16_be(it.data, pes_off + 4u64)?.to_u64()
+            let next_after_sys: u64 = pes_off + 6u64 + sys_len
+            if next_after_sys > n {
+                it.pos = n
+                fail .Truncated { needed: next_after_sys, available: n }
+            }
+            pes_off = next_after_sys
+        }
+
+        let pes_res: Result<(PsPesPacket, u64), SubtitleError> =
+            try parse_pes_private1(it.data, pack, start, pes_off)
+        match pes_res {
+            .Ok((pkt, next_pos)) => {
+                it.pos = next_pos
+                return .Some(pkt)
+            }
+            .Err(SubtitleError.Truncated { needed, available }) => {
+                it.pos = n
+                fail .Truncated { needed, available }
+            }
+            .Err(_) => {
+                // Non-Private-Stream-1 pack (e.g. nav/video/audio/padding); scan forward.
+                it.pos = start + 4u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MPEG-2 PS Pack & PES Private Stream 1 Wire Writers
+// ---------------------------------------------------------------------------
+
+/// Append a 5-byte 33-bit MPEG-2 PES PTS or DTS timestamp with `prefix_nibble`.
+pub fn write_pes_clock_33(mut b: std.bytes.Bytes, ticks_90k: u64, prefix_nibble: u8) {
+    let t: u64 = ticks_90k & MPEG_CLOCK_33_MASK
+    let hi: u8 = ((t >> 30u64) & 0x07u64).to_u8()
+    let mid: u64 = (t >> 15u64) & 0x7FFFu64
+    let lo: u64 = t & 0x7FFFu64
+    b.push_byte(((prefix_nibble & 0x0Fu8) << 4u8) | (hi << 1u8) | 0x01u8)
+    b.push_byte(((mid >> 7u64) & 0xFFu64).to_u8())
+    b.push_byte((((mid & 0x7Fu64) << 1u64) | 0x01u64).to_u8())
+    b.push_byte(((lo >> 7u64) & 0xFFu64).to_u8())
+    b.push_byte((((lo & 0x7Fu64) << 1u64) | 0x01u64).to_u8())
+}
+
+/// Append a 14-byte MPEG-2 Program Stream Pack Header (`stuffing_len = 0`).
+pub fn write_ps_pack_header(mut b: std.bytes.Bytes, scr: MpegClock, mux_rate: u32) {
+    let base: u64 = scr.base_90k & MPEG_CLOCK_33_MASK
+    let ext: u16 = scr.ext_27m & 0x01FFu16
+    let hi: u8 = ((base >> 30u64) & 0x07u64).to_u8()
+    let mid: u64 = (base >> 15u64) & 0x7FFFu64
+    let lo: u64 = base & 0x7FFFu64
+
+    b.push_byte(0x00u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x01u8)
+    b.push_byte(PS_PACK_START_CODE)
+
+    // b4: 01 | hi(3) | 1 | mid[14..13](2)
+    b.push_byte(0x44u8 | (hi << 3u8) | ((mid >> 13u64) & 0x03u64).to_u8())
+    // b5: mid[12..5]
+    b.push_byte(((mid >> 5u64) & 0xFFu64).to_u8())
+    // b6: mid[4..0](5) | 1 | lo[14..13](2)
+    b.push_byte((((mid & 0x1Fu64) << 3u64).to_u8()) | 0x04u8 | ((lo >> 13u64) & 0x03u64).to_u8())
+    // b7: lo[12..5]
+    b.push_byte(((lo >> 5u64) & 0xFFu64).to_u8())
+    // b8: lo[4..0](5) | 1 | ext[8..7](2)
+    b.push_byte((((lo & 0x1Fu64) << 3u64).to_u8()) | 0x04u8 | ((ext >> 7u16) & 0x03u16).to_u8())
+    // b9: ext[6..0](7) | 1
+    b.push_byte((((ext & 0x7Fu16) << 1u16) | 0x01u16).to_u8())
+    // b10..b12: mux_rate(22) | 11
+    let mr: u32 = mux_rate & 0x003F_FFFFu32
+    b.push_byte(((mr >> 14u32) & 0xFFu32).to_u8())
+    b.push_byte(((mr >> 6u32) & 0xFFu32).to_u8())
+    b.push_byte((((mr & 0x3Fu32) << 2u32) | 0x03u32).to_u8())
+    // b13: reserved(11111) | stuffing_len(000)
+    b.push_byte(0xF8u8)
+}
+
+/// Append a complete MPEG-2 PS pack containing one Private Stream 1 PES packet.
+///
+/// If `pad_to_2048` is `true` and total pack bytes `< 2048`, pads the remainder of the
+/// 2048-byte DVD sector with a standard MPEG-2 Padding Stream (`0x00 0x00 0x01 0xBE`) or zeros.
+pub fn write_ps_pes_spu_pack(
+    mut b: std.bytes.Bytes,
+    scr: MpegClock,
+    pts_90k: Option<u64>,
+    substream_id: u8,
+    payload: [u8],
+    pad_to_2048: bool,
+) fails { SubtitleError } {
+    let hdr_data_len: u64 = match pts_90k {
+        .Some(_) => 5u64,
+        .None => 0u64,
+    }
+    let pes_len: u64 = 3u64 + hdr_data_len + 1u64 + payload.len()
+    if pes_len > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    let pack_start: u64 = b.len()
+    write_ps_pack_header(mut b, scr, 25200u32)
+    b.push_byte(0x00u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x01u8)
+    b.push_byte(PES_PRIVATE_STREAM_1)
+    b.push_u16_be(pes_len.to_u16())
+    b.push_byte(0x81u8)
+    match pts_90k {
+        .Some(pts) => {
+            b.push_byte(0x80u8)
+            b.push_byte(0x05u8)
+            write_pes_clock_33(mut b, pts, 0b0010u8)
+        }
+        .None => {
+            b.push_byte(0x00u8)
+            b.push_byte(0x00u8)
+        }
+    }
+    b.push_byte(substream_id)
+    b.push_bytes(payload)
+
+    if pad_to_2048 {
+        let written: u64 = b.len() - pack_start
+        if written < 2048u64 {
+            let rem: u64 = 2048u64 - written
+            if rem >= 6u64 {
+                b.push_byte(0x00u8)
+                b.push_byte(0x00u8)
+                b.push_byte(0x01u8)
+                b.push_byte(PES_PADDING_STREAM)
+                b.push_u16_be((rem - 6u64).to_u16())
+                let pi: u64 = 0u64
+                while pi < rem - 6u64 {
+                    b.push_byte(0xFFu8)
+                    pi += 1u64
+                }
+            } else {
+                let pi: u64 = 0u64
+                while pi < rem {
+                    b.push_byte(0x00u8)
+                    pi += 1u64
+                }
+            }
+        }
+    }
+}

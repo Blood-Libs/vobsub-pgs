@@ -1,0 +1,1469 @@
+/// Zero-allocation Blu-ray Presentation Graphic Stream (PGS / `.sup`) binary
+/// codec, streaming 8-bit RLE decoder (`PgsRleDecoder`, `decode_pgs_rle_into`,
+/// `decode_pgs_rle_rgba_into`), `DisplaySetIter`, and canonical `PgsWriter`.
+///
+/// Implements BD-ROM Part 3-1 Section 9.14 HDMV PGS binary framing:
+/// - `"PG"` (`0x50 0x47`) header + 32-bit 90 kHz PTS/DTS + segment type + 16-bit length
+/// - `0x14` PDS (Palette Definition Segment, YCrCbA -> RGBA BT.709 / BT.601)
+/// - `0x15` ODS (Object Definition Segment, First/Intermediate/Last/FirstAndLast + 8-bit RLE)
+/// - `0x16` PCS (Presentation Composition Segment, Normal/AcquisitionPoint/EpochStart, objects + crops + forced)
+/// - `0x17` WDS (Window Definition Segment)
+/// - `0x80` END (End of Display Set Segment)
+namespace vobsub_pgs
+
+/// PGS segment magic bytes (`"PG"`).
+pub const PGS_MAGIC_0: u8 = 0x50u8
+pub const PGS_MAGIC_1: u8 = 0x47u8
+pub const PGS_SEGMENT_HEADER_LEN: u64 = 13u64
+
+/// PGS segment type codes.
+pub const PGS_SEG_PDS: u8 = 0x14u8
+pub const PGS_SEG_ODS: u8 = 0x15u8
+pub const PGS_SEG_PCS: u8 = 0x16u8
+pub const PGS_SEG_WDS: u8 = 0x17u8
+pub const PGS_SEG_END: u8 = 0x80u8
+
+/// PGS PCS composition state bytes.
+pub const PGS_STATE_NORMAL: u8 = 0x00u8
+pub const PGS_STATE_ACQUISITION: u8 = 0x40u8
+pub const PGS_STATE_EPOCH_START: u8 = 0x80u8
+
+/// PGS ODS sequence fragment flag bytes.
+pub const PGS_ODS_INTERMEDIATE: u8 = 0x00u8
+pub const PGS_ODS_LAST: u8 = 0x40u8
+pub const PGS_ODS_FIRST: u8 = 0x80u8
+pub const PGS_ODS_FIRST_AND_LAST: u8 = 0xC0u8
+
+/// Maximum single ODS payload bytes (`65535`); first fragment reserves 11B header (`65524` RLE bytes).
+pub const PGS_MAX_SEGMENT_PAYLOAD: u16 = 65535u16
+
+// ---------------------------------------------------------------------------
+// PGS Segment & Payload Types (Zero-Alloc `@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Blu-ray PGS segment kind.
+@derive(Copy, Eq, Show)
+pub enum PgsSegmentType {
+    /// `0x14` — Palette Definition Segment.
+    Pds
+    /// `0x15` — Object Definition Segment.
+    Ods
+    /// `0x16` — Presentation Composition Segment.
+    Pcs
+    /// `0x17` — Window Definition Segment.
+    Wds
+    /// `0x80` — End of Display Set Segment.
+    End
+}
+
+/// Convert a `PgsSegmentType` back to its wire byte (`0x14`..`0x17`, `0x80`).
+@inline(always)
+pub fn PgsSegmentType.to_byte(t: PgsSegmentType) -> u8 {
+    match t {
+        .Pds => PGS_SEG_PDS,
+        .Ods => PGS_SEG_ODS,
+        .Pcs => PGS_SEG_PCS,
+        .Wds => PGS_SEG_WDS,
+        .End => PGS_SEG_END,
+    }
+}
+
+/// Parsed 13-byte Blu-ray PGS segment header + payload slice range.
+@derive(Copy, Eq, Show)
+pub struct PgsSegmentHeader {
+    /// 32-bit Presentation Time Stamp (90 kHz clock ticks).
+    pub pts_90k: u32
+    /// 32-bit Decoding Time Stamp (90 kHz clock ticks, typically `0`).
+    pub dts_90k: u32
+    /// Segment kind (`Pds`, `Ods`, `Pcs`, `Wds`, `End`).
+    pub seg_type: PgsSegmentType
+    /// Byte offset of the segment payload inside the `.sup` buffer.
+    pub payload_offset: u64
+    /// Byte length of the segment payload (`0..=65535`).
+    pub payload_len: u16
+}
+
+/// Presentation timestamp in rounded milliseconds (`round(pts_90k / 90)`).
+@inline(always)
+pub fn PgsSegmentHeader.pts_ms(h: PgsSegmentHeader) -> u64 {
+    (h.pts_90k.to_u64() + 45u64) / 90u64
+}
+
+/// Borrow the segment payload slice from the parent `.sup` byte buffer.
+@inline(always)
+pub fn PgsSegmentHeader.payload(h: PgsSegmentHeader, data: [u8]) -> [u8] from { data } {
+    data[h.payload_offset..h.payload_offset + h.payload_len.to_u64()]
+}
+
+/// PCS composition state (`0x00` Normal, `0x40` AcquisitionPoint, `0x80` EpochStart).
+@derive(Copy, Eq, Show)
+pub enum PgsCompositionState {
+    Normal
+    AcquisitionPoint
+    EpochStart
+}
+
+@inline(always)
+pub fn PgsCompositionState.to_byte(s: PgsCompositionState) -> u8 {
+    match s {
+        .Normal => PGS_STATE_NORMAL,
+        .AcquisitionPoint => PGS_STATE_ACQUISITION,
+        .EpochStart => PGS_STATE_EPOCH_START,
+    }
+}
+
+/// A single composition object placement inside a `PCS` (`0x16`).
+@derive(Copy, Eq, Show)
+pub struct PgsCompositionObject {
+    pub object_id: u16
+    pub window_id: u8
+    pub cropped: bool
+    pub forced: bool
+    pub x: u16
+    pub y: u16
+    pub crop_x: u16
+    pub crop_y: u16
+    pub crop_width: u16
+    pub crop_height: u16
+}
+
+/// Parsed Presentation Composition Segment (`0x16`, zero-alloc).
+@derive(Copy, Eq, Show)
+pub struct PgsPcs {
+    pub video_width: u16
+    pub video_height: u16
+    pub frame_rate: u8
+    pub composition_number: u16
+    pub state: PgsCompositionState
+    pub palette_update: bool
+    pub palette_id: u8
+    pub num_objects: u8
+    pub objects_offset: u64
+    pub objects_len: u64
+}
+
+/// Zero-allocation iterator over `PgsCompositionObject`s in a `PgsPcs`.
+@derive(Copy, Eq)
+pub struct PgsCompObjectIter {
+    pub data: [u8]
+    pub pos: u64
+    pub end: u64
+    pub remaining: u8
+}
+
+/// Create a zero-alloc iterator over the composition objects of `pcs`.
+@inline(always)
+pub fn PgsPcs.objects(pcs: PgsPcs, data: [u8]) -> PgsCompObjectIter from { data } {
+    PgsCompObjectIter {
+        data,
+        pos: pcs.objects_offset,
+        end: pcs.objects_offset + pcs.objects_len,
+        remaining: pcs.num_objects,
+    }
+}
+
+/// Advance to the next `PgsCompositionObject`. Zero heap allocations.
+pub fn PgsCompObjectIter.next(mut it: PgsCompObjectIter) -> Option<PgsCompositionObject> fails { SubtitleError } {
+    if it.remaining == 0u8 {
+        return .None
+    }
+    if it.pos + 8u64 > it.end {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_PCS }
+    }
+    let object_id: u16 = read_u16_be(it.data, it.pos)?
+    let window_id: u8 = it.data[it.pos + 2u64]
+    let flags: u8 = it.data[it.pos + 3u64]
+    let cropped: bool = (flags & 0x80u8) != 0u8
+    let forced: bool = (flags & 0x40u8) != 0u8
+    let x: u16 = read_u16_be(it.data, it.pos + 4u64)?
+    let y: u16 = read_u16_be(it.data, it.pos + 6u64)?
+    let crop_x: u16 = 0u16
+    let crop_y: u16 = 0u16
+    let crop_width: u16 = 0u16
+    let crop_height: u16 = 0u16
+    let advance: u64 = 8u64
+    if cropped {
+        if it.pos + 16u64 > it.end {
+            fail .InvalidPgsSegment { seg_type: PGS_SEG_PCS }
+        }
+        crop_x = read_u16_be(it.data, it.pos + 8u64)?
+        crop_y = read_u16_be(it.data, it.pos + 10u64)?
+        crop_width = read_u16_be(it.data, it.pos + 12u64)?
+        crop_height = read_u16_be(it.data, it.pos + 14u64)?
+        advance = 16u64
+    }
+    it.pos += advance
+    it.remaining -= 1u8
+    .Some(PgsCompositionObject {
+        object_id,
+        window_id,
+        cropped,
+        forced,
+        x,
+        y,
+        crop_x,
+        crop_y,
+        crop_width,
+        crop_height,
+    })
+}
+
+/// Window definition entry inside a `WDS` (`0x17`).
+@derive(Copy, Eq, Show)
+pub struct PgsWindow {
+    pub window_id: u8
+    pub x: u16
+    pub y: u16
+    pub width: u16
+    pub height: u16
+}
+
+/// Parsed Window Definition Segment (`0x17`, zero-alloc).
+@derive(Copy, Eq, Show)
+pub struct PgsWds {
+    pub num_windows: u8
+    pub windows_offset: u64
+    pub windows_len: u64
+}
+
+/// Zero-allocation iterator over `PgsWindow` entries in a `PgsWds`.
+@derive(Copy, Eq)
+pub struct PgsWindowIter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u8
+}
+
+@inline(always)
+pub fn PgsWds.windows(wds: PgsWds, data: [u8]) -> PgsWindowIter from { data } {
+    PgsWindowIter {
+        data,
+        pos: wds.windows_offset,
+        remaining: wds.num_windows,
+    }
+}
+
+pub fn PgsWindowIter.next(mut it: PgsWindowIter) -> Option<PgsWindow> fails { SubtitleError } {
+    if it.remaining == 0u8 {
+        return .None
+    }
+    if it.pos + 9u64 > it.data.len() {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_WDS }
+    }
+    let w: PgsWindow = PgsWindow {
+        window_id: it.data[it.pos],
+        x: read_u16_be(it.data, it.pos + 1u64)?,
+        y: read_u16_be(it.data, it.pos + 3u64)?,
+        width: read_u16_be(it.data, it.pos + 5u64)?,
+        height: read_u16_be(it.data, it.pos + 7u64)?,
+    }
+    it.pos += 9u64
+    it.remaining -= 1u8
+    .Some(w)
+}
+
+/// Single palette entry inside a `PDS` (`0x14`).
+@derive(Copy, Eq, Show)
+pub struct PgsPaletteEntry {
+    pub id: u8
+    pub color: YCrCbA
+}
+
+/// Parsed Palette Definition Segment (`0x14`, zero-alloc).
+@derive(Copy, Eq, Show)
+pub struct PgsPds {
+    pub palette_id: u8
+    pub palette_version: u8
+    pub entry_count: u16
+    pub entries_offset: u64
+}
+
+/// Zero-allocation iterator over `PgsPaletteEntry` items in a `PgsPds`.
+@derive(Copy, Eq)
+pub struct PgsPaletteIter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u16
+}
+
+@inline(always)
+pub fn PgsPds.entries(pds: PgsPds, data: [u8]) -> PgsPaletteIter from { data } {
+    PgsPaletteIter {
+        data,
+        pos: pds.entries_offset,
+        remaining: pds.entry_count,
+    }
+}
+
+pub fn PgsPaletteIter.next(mut it: PgsPaletteIter) -> Option<PgsPaletteEntry> fails { SubtitleError } {
+    if it.remaining == 0u16 {
+        return .None
+    }
+    if it.pos + 5u64 > it.data.len() {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_PDS }
+    }
+    let e: PgsPaletteEntry = PgsPaletteEntry {
+        id: it.data[it.pos],
+        color: YCrCbA {
+            y: it.data[it.pos + 1u64],
+            cr: it.data[it.pos + 2u64],
+            cb: it.data[it.pos + 3u64],
+            a: it.data[it.pos + 4u64],
+        },
+    }
+    it.pos += 5u64
+    it.remaining -= 1u16
+    .Some(e)
+}
+
+/// Apply all entries of `pds` into a 256-entry `Rgba` palette table using `matrix`
+/// (`ColorMatrix.Bt709` for HD Blu-ray, `ColorMatrix.Bt601` for SD). Zero heap allocations.
+pub fn apply_pds_to_rgba_table(
+    pds: PgsPds,
+    data: [u8],
+    matrix: ColorMatrix,
+    mut table: [Rgba; 256],
+) -> u16 fails { SubtitleError } {
+    let it: PgsPaletteIter = pds.entries(data)
+    let applied: u16 = 0u16
+    loop {
+        let .Some(e) = it.next()? else { break }
+        table[e.id.to_u64()] = ycrcba_to_rgba(e.color, matrix)
+        applied += 1u16
+    }
+    applied
+}
+
+/// ODS fragment sequence role (`0x00`, `0x40`, `0x80`, `0xC0`).
+@derive(Copy, Eq, Show)
+pub enum PgsOdsSequence {
+    Intermediate
+    Last
+    First
+    FirstAndLast
+}
+
+@inline(always)
+pub fn PgsOdsSequence.to_byte(s: PgsOdsSequence) -> u8 {
+    match s {
+        .Intermediate => PGS_ODS_INTERMEDIATE,
+        .Last => PGS_ODS_LAST,
+        .First => PGS_ODS_FIRST,
+        .FirstAndLast => PGS_ODS_FIRST_AND_LAST,
+    }
+}
+
+@inline(always)
+pub fn PgsOdsSequence.is_first(s: PgsOdsSequence) -> bool {
+    match s {
+        .First | .FirstAndLast => true,
+        .Intermediate | .Last => false,
+    }
+}
+
+@inline(always)
+pub fn PgsOdsSequence.is_last(s: PgsOdsSequence) -> bool {
+    match s {
+        .Last | .FirstAndLast => true,
+        .Intermediate | .First => false,
+    }
+}
+
+/// Parsed Object Definition Segment (`0x15`, zero-alloc).
+@derive(Copy, Eq, Show)
+pub struct PgsOds {
+    pub object_id: u16
+    pub object_version: u8
+    pub sequence: PgsOdsSequence
+    /// Total 24-bit object data length (`width(2) + height(2) + rle_bytes`), valid when `sequence.is_first()`.
+    pub total_data_len: u32
+    /// Bitmap width in pixels, valid when `sequence.is_first()`.
+    pub width: u16
+    /// Bitmap height in pixels, valid when `sequence.is_first()`.
+    pub height: u16
+    /// Byte offset of this segment's RLE data fragment inside the `.sup` buffer.
+    pub rle_offset: u64
+    /// Byte length of this segment's RLE data fragment.
+    pub rle_len: u16
+}
+
+/// Borrow the RLE fragment bytes of this `PgsOds` from the parent `.sup` buffer.
+@inline(always)
+pub fn PgsOds.rle_bytes(ods: PgsOds, data: [u8]) -> [u8] from { data } {
+    data[ods.rle_offset..ods.rle_offset + ods.rle_len.to_u64()]
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc PGS Segment Iterator & Typed Segment Parsers
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming iterator over Blu-ray PGS `.sup` segments
+/// (`@derive(Copy)`, proven `@budget(max_heap_allocs: 0)`).
+@derive(Copy, Eq)
+pub struct PgsSegmentIter {
+    pub data: [u8]
+    pub pos: u64
+    pub end: u64
+}
+
+@inline(always)
+pub fn PgsSegmentIter.new(data: [u8]) -> PgsSegmentIter from { data } {
+    PgsSegmentIter { data, pos: 0u64, end: data.len() }
+}
+
+@inline(always)
+pub fn PgsSegmentIter.with_range(data: [u8], start: u64, end: u64) -> PgsSegmentIter from { data } {
+    let clamped_end: u64 = if end <= data.len() { end } else { data.len() }
+    let clamped_start: u64 = if start <= clamped_end { start } else { clamped_end }
+    PgsSegmentIter { data, pos: clamped_start, end: clamped_end }
+}
+
+/// Advance to the next PGS segment header, or `.None` at exact EOF. Zero heap allocations.
+pub fn PgsSegmentIter.next(mut it: PgsSegmentIter) -> Option<PgsSegmentHeader> fails { SubtitleError } {
+    if it.pos >= it.end {
+        return .None
+    }
+    let rem: u64 = it.end - it.pos
+    if rem < PGS_SEGMENT_HEADER_LEN {
+        fail .Truncated { needed: PGS_SEGMENT_HEADER_LEN, available: rem }
+    }
+    let off: u64 = it.pos
+    if it.data[off] != PGS_MAGIC_0 || it.data[off + 1u64] != PGS_MAGIC_1 {
+        fail .InvalidPgsMagic
+    }
+    let pts_90k: u32 = read_u32_be(it.data, off + 2u64)?
+    let dts_90k: u32 = read_u32_be(it.data, off + 6u64)?
+    let raw_type: u8 = it.data[off + 10u64]
+    let seg_type: PgsSegmentType = if raw_type == PGS_SEG_PDS {
+        .Pds
+    } else if raw_type == PGS_SEG_ODS {
+        .Ods
+    } else if raw_type == PGS_SEG_PCS {
+        .Pcs
+    } else if raw_type == PGS_SEG_WDS {
+        .Wds
+    } else if raw_type == PGS_SEG_END {
+        .End
+    } else {
+        fail .UnknownPgsSegmentType { seg_type: raw_type }
+    }
+    let payload_len: u16 = read_u16_be(it.data, off + 11u64)?
+    let payload_offset: u64 = off + PGS_SEGMENT_HEADER_LEN
+    let next_pos: u64 = checked_add_u64(payload_offset, payload_len.to_u64())?
+    if next_pos > it.end {
+        fail .Truncated { needed: next_pos - off, available: rem }
+    }
+    it.pos = next_pos
+    .Some(PgsSegmentHeader {
+        pts_90k,
+        dts_90k,
+        seg_type,
+        payload_offset,
+        payload_len,
+    })
+}
+
+/// Parse a `PCS` (`0x16`) segment payload with zero heap allocations.
+pub fn parse_pgs_pcs(seg: PgsSegmentHeader, data: [u8]) -> PgsPcs fails { SubtitleError } {
+    if seg.seg_type != .Pcs {
+        fail .InvalidPgsSegment { seg_type: seg.seg_type.to_byte() }
+    }
+    let plen: u64 = seg.payload_len.to_u64()
+    let off: u64 = seg.payload_offset
+    if plen < 11u64 || off + plen > data.len() {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_PCS }
+    }
+    let video_width: u16 = read_u16_be(data, off)?
+    let video_height: u16 = read_u16_be(data, off + 2u64)?
+    let frame_rate: u8 = data[off + 4u64]
+    let composition_number: u16 = read_u16_be(data, off + 5u64)?
+    let state_raw: u8 = data[off + 7u64]
+    let state: PgsCompositionState = if state_raw == PGS_STATE_NORMAL {
+        .Normal
+    } else if state_raw == PGS_STATE_ACQUISITION {
+        .AcquisitionPoint
+    } else if state_raw == PGS_STATE_EPOCH_START {
+        .EpochStart
+    } else {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_PCS }
+    }
+    let pal_upd_raw: u8 = data[off + 8u64]
+    if pal_upd_raw != 0x00u8 && pal_upd_raw != 0x80u8 {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_PCS }
+    }
+    let palette_update: bool = pal_upd_raw == 0x80u8
+    let palette_id: u8 = data[off + 9u64]
+    let num_objects: u8 = data[off + 10u64]
+
+    // Eagerly validate composition object list lengths.
+    let obj_off: u64 = off + 11u64
+    let obj_end: u64 = off + plen
+    let cur: u64 = obj_off
+    let i: u8 = 0u8
+    while i < num_objects {
+        if cur + 8u64 > obj_end {
+            fail .InvalidPgsSegment { seg_type: PGS_SEG_PCS }
+        }
+        let flags: u8 = data[cur + 3u64]
+        let step: u64 = if (flags & 0x80u8) != 0u8 { 16u64 } else { 8u64 }
+        if cur + step > obj_end {
+            fail .InvalidPgsSegment { seg_type: PGS_SEG_PCS }
+        }
+        cur += step
+        i += 1u8
+    }
+
+    PgsPcs {
+        video_width,
+        video_height,
+        frame_rate,
+        composition_number,
+        state,
+        palette_update,
+        palette_id,
+        num_objects,
+        objects_offset: obj_off,
+        objects_len: cur - obj_off,
+    }
+}
+
+/// Parse a `WDS` (`0x17`) segment payload with zero heap allocations.
+pub fn parse_pgs_wds(seg: PgsSegmentHeader, data: [u8]) -> PgsWds fails { SubtitleError } {
+    if seg.seg_type != .Wds {
+        fail .InvalidPgsSegment { seg_type: seg.seg_type.to_byte() }
+    }
+    let plen: u64 = seg.payload_len.to_u64()
+    let off: u64 = seg.payload_offset
+    if plen < 1u64 || off + plen > data.len() {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_WDS }
+    }
+    let num_windows: u8 = data[off]
+    let expected: u64 = 1u64 + (num_windows.to_u64() * 9u64)
+    if plen < expected {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_WDS }
+    }
+    PgsWds {
+        num_windows,
+        windows_offset: off + 1u64,
+        windows_len: num_windows.to_u64() * 9u64,
+    }
+}
+
+/// Parse a `PDS` (`0x14`) segment payload with zero heap allocations.
+pub fn parse_pgs_pds(seg: PgsSegmentHeader, data: [u8]) -> PgsPds fails { SubtitleError } {
+    if seg.seg_type != .Pds {
+        fail .InvalidPgsSegment { seg_type: seg.seg_type.to_byte() }
+    }
+    let plen: u64 = seg.payload_len.to_u64()
+    let off: u64 = seg.payload_offset
+    if plen < 2u64 || off + plen > data.len() {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_PDS }
+    }
+    let body: u64 = plen - 2u64
+    if (body % 5u64) != 0u64 {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_PDS }
+    }
+    PgsPds {
+        palette_id: data[off],
+        palette_version: data[off + 1u64],
+        entry_count: (body / 5u64).to_u16(),
+        entries_offset: off + 2u64,
+    }
+}
+
+/// Parse an `ODS` (`0x15`) segment payload with zero heap allocations.
+pub fn parse_pgs_ods(seg: PgsSegmentHeader, data: [u8]) -> PgsOds fails { SubtitleError } {
+    if seg.seg_type != .Ods {
+        fail .InvalidPgsSegment { seg_type: seg.seg_type.to_byte() }
+    }
+    let plen: u64 = seg.payload_len.to_u64()
+    let off: u64 = seg.payload_offset
+    if plen < 4u64 || off + plen > data.len() {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_ODS }
+    }
+    let object_id: u16 = read_u16_be(data, off)?
+    let object_version: u8 = data[off + 2u64]
+    let seq_raw: u8 = data[off + 3u64]
+    let sequence: PgsOdsSequence = if seq_raw == PGS_ODS_INTERMEDIATE {
+        .Intermediate
+    } else if seq_raw == PGS_ODS_LAST {
+        .Last
+    } else if seq_raw == PGS_ODS_FIRST {
+        .First
+    } else if seq_raw == PGS_ODS_FIRST_AND_LAST {
+        .FirstAndLast
+    } else {
+        fail .InvalidPgsOdsSequence { flag: seq_raw }
+    }
+
+    if sequence.is_first() {
+        if plen < 11u64 {
+            fail .InvalidPgsSegment { seg_type: PGS_SEG_ODS }
+        }
+        let total_data_len: u32 = read_u24_be(data, off + 4u64)?
+        if total_data_len < 4u32 {
+            fail .InvalidPgsSegment { seg_type: PGS_SEG_ODS }
+        }
+        let width: u16 = read_u16_be(data, off + 7u64)?
+        let height: u16 = read_u16_be(data, off + 9u64)?
+        let rle_len: u16 = (plen - 11u64).to_u16()
+        PgsOds {
+            object_id,
+            object_version,
+            sequence,
+            total_data_len,
+            width,
+            height,
+            rle_offset: off + 11u64,
+            rle_len,
+        }
+    } else {
+        PgsOds {
+            object_id,
+            object_version,
+            sequence,
+            total_data_len: 0u32,
+            width: 0u16,
+            height: 0u16,
+            rle_offset: off + 4u64,
+            rle_len: (plen - 4u64).to_u16(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Streaming PGS 8-bit RLE Decoder (`PgsRleDecoder`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming Blu-ray PGS 8-bit RLE decoder supporting both single-segment
+/// and multi-fragment (`First` + `Intermediate`* + `Last`) ODS streams.
+@derive(Copy, Eq, Show)
+pub struct PgsRleDecoder {
+    pub width: u64
+    pub height: u64
+    pub x: u64
+    pub y: u64
+    priv state: u8
+    priv pending_hi: u8
+    priv pending_lo: u8
+}
+
+/// Initialize a `PgsRleDecoder` for a `width × height` bitmap.
+pub fn PgsRleDecoder.new(width: u16, height: u16) -> PgsRleDecoder {
+    PgsRleDecoder {
+        width: width.to_u64(),
+        height: height.to_u64(),
+        x: 0u64,
+        y: 0u64,
+        state: 0u8,
+        pending_hi: 0u8,
+        pending_lo: 0u8,
+    }
+}
+
+@inline(always)
+priv fn pgs_emit_run_indexed(
+    mut dec: PgsRleDecoder,
+    count: u64,
+    color: u8,
+    mut out: [u8],
+) fails { SubtitleError } {
+    if count == 0u64 {
+        return
+    }
+    if dec.y >= dec.height || dec.x + count > dec.width {
+        fail .ScanLineTooLong { line: dec.y.to_u16(), x: dec.x + count, width: dec.width }
+    }
+    let dst: u64 = (dec.y * dec.width) + dec.x
+    let end: u64 = dst + count
+    while dst < end {
+        out[dst] = color
+        dst += 1u64
+    }
+    dec.x += count
+}
+
+@inline(always)
+priv fn pgs_emit_eol_indexed(mut dec: PgsRleDecoder, mut out: [u8]) fails { SubtitleError } {
+    if dec.y >= dec.height {
+        // Tolerate one redundant trailing EOL only when already exactly finished.
+        if dec.x == 0u64 && dec.y == dec.height {
+            return
+        }
+        fail .ScanLineTooLong { line: dec.y.to_u16(), x: dec.x, width: dec.width }
+    }
+    if dec.x < dec.width {
+        let dst: u64 = (dec.y * dec.width) + dec.x
+        let end: u64 = (dec.y + 1u64) * dec.width
+        while dst < end {
+            out[dst] = 0u8
+            dst += 1u64
+        }
+    }
+    dec.x = 0u64
+    dec.y += 1u64
+}
+
+/// Feed one RLE fragment chunk into `dec`, writing 8-bit palette indices into `out[0..width*height]`.
+/// Zero heap allocations.
+pub fn PgsRleDecoder.feed_indexed(
+    mut dec: PgsRleDecoder,
+    chunk: [u8],
+    mut out: [u8],
+) fails { SubtitleError } {
+    let npix: u64 = checked_mul_u64(dec.width, dec.height)?
+    if out.len() < npix {
+        fail .BufferTooSmall { needed: npix, provided: out.len() }
+    }
+    let n: u64 = chunk.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = chunk[i]
+        i += 1u64
+        let st: u8 = dec.state
+        if st == 0u8 {
+            if b != 0u8 {
+                pgs_emit_run_indexed(mut dec, 1u64, b, mut out)?
+            } else {
+                dec.state = 1u8
+            }
+        } else if st == 1u8 {
+            if b == 0u8 {
+                pgs_emit_eol_indexed(mut dec, mut out)?
+                dec.state = 0u8
+            } else {
+                let flag: u8 = b & 0xC0u8
+                let low6: u8 = b & 0x3Fu8
+                if flag == 0x00u8 {
+                    pgs_emit_run_indexed(mut dec, low6.to_u64(), 0u8, mut out)?
+                    dec.state = 0u8
+                } else if flag == 0x40u8 {
+                    dec.pending_hi = low6
+                    dec.state = 2u8
+                } else if flag == 0x80u8 {
+                    dec.pending_hi = low6
+                    dec.state = 3u8
+                } else {
+                    dec.pending_hi = low6
+                    dec.state = 4u8
+                }
+            }
+        } else if st == 2u8 {
+            let count: u64 = (dec.pending_hi.to_u64() << 8u64) | b.to_u64()
+            pgs_emit_run_indexed(mut dec, count, 0u8, mut out)?
+            dec.state = 0u8
+        } else if st == 3u8 {
+            pgs_emit_run_indexed(mut dec, dec.pending_hi.to_u64(), b, mut out)?
+            dec.state = 0u8
+        } else if st == 4u8 {
+            dec.pending_lo = b
+            dec.state = 5u8
+        } else {
+            let count: u64 = (dec.pending_hi.to_u64() << 8u64) | dec.pending_lo.to_u64()
+            pgs_emit_run_indexed(mut dec, count, b, mut out)?
+            dec.state = 0u8
+        }
+    }
+}
+
+/// Finish indexed RLE decoding: verifies no truncated escape sequence and zero-fills any trailing unwritten rows.
+pub fn PgsRleDecoder.finish_indexed(mut dec: PgsRleDecoder, mut out: [u8]) -> u64 fails { SubtitleError } {
+    if dec.state != 0u8 {
+        fail .InvalidRleData
+    }
+    let npix: u64 = checked_mul_u64(dec.width, dec.height)?
+    if out.len() < npix {
+        fail .BufferTooSmall { needed: npix, provided: out.len() }
+    }
+    while dec.y < dec.height {
+        pgs_emit_eol_indexed(mut dec, mut out)?
+    }
+    npix
+}
+
+@inline(always)
+priv fn pgs_emit_run_rgba(
+    mut dec: PgsRleDecoder,
+    count: u64,
+    color: u8,
+    palette: [Rgba; 256],
+    mut out_rgba: [u8],
+) fails { SubtitleError } {
+    if count == 0u64 {
+        return
+    }
+    if dec.y >= dec.height || dec.x + count > dec.width {
+        fail .ScanLineTooLong { line: dec.y.to_u16(), x: dec.x + count, width: dec.width }
+    }
+    let px: Rgba = palette[color.to_u64()]
+    let dst: u64 = ((dec.y * dec.width) + dec.x) * 4u64
+    let rem: u64 = count
+    while rem > 0u64 {
+        out_rgba[dst] = px.r
+        out_rgba[dst + 1u64] = px.g
+        out_rgba[dst + 2u64] = px.b
+        out_rgba[dst + 3u64] = px.a
+        dst += 4u64
+        rem -= 1u64
+    }
+    dec.x += count
+}
+
+@inline(always)
+priv fn pgs_emit_eol_rgba(
+    mut dec: PgsRleDecoder,
+    palette: [Rgba; 256],
+    mut out_rgba: [u8],
+) fails { SubtitleError } {
+    if dec.y >= dec.height {
+        if dec.x == 0u64 && dec.y == dec.height {
+            return
+        }
+        fail .ScanLineTooLong { line: dec.y.to_u16(), x: dec.x, width: dec.width }
+    }
+    if dec.x < dec.width {
+        let px0: Rgba = palette[0u64]
+        let dst: u64 = ((dec.y * dec.width) + dec.x) * 4u64
+        let rem: u64 = dec.width - dec.x
+        while rem > 0u64 {
+            out_rgba[dst] = px0.r
+            out_rgba[dst + 1u64] = px0.g
+            out_rgba[dst + 2u64] = px0.b
+            out_rgba[dst + 3u64] = px0.a
+            dst += 4u64
+            rem -= 1u64
+        }
+    }
+    dec.x = 0u64
+    dec.y += 1u64
+}
+
+/// Feed one RLE fragment directly into an RGBA32 destination buffer (`width * height * 4` bytes).
+/// Zero heap allocations.
+pub fn PgsRleDecoder.feed_rgba(
+    mut dec: PgsRleDecoder,
+    chunk: [u8],
+    palette: [Rgba; 256],
+    mut out_rgba: [u8],
+) fails { SubtitleError } {
+    let npix: u64 = checked_mul_u64(dec.width, dec.height)?
+    let nbytes: u64 = checked_mul_u64(npix, 4u64)?
+    if out_rgba.len() < nbytes {
+        fail .BufferTooSmall { needed: nbytes, provided: out_rgba.len() }
+    }
+    let n: u64 = chunk.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = chunk[i]
+        i += 1u64
+        let st: u8 = dec.state
+        if st == 0u8 {
+            if b != 0u8 {
+                pgs_emit_run_rgba(mut dec, 1u64, b, palette, mut out_rgba)?
+            } else {
+                dec.state = 1u8
+            }
+        } else if st == 1u8 {
+            if b == 0u8 {
+                pgs_emit_eol_rgba(mut dec, palette, mut out_rgba)?
+                dec.state = 0u8
+            } else {
+                let flag: u8 = b & 0xC0u8
+                let low6: u8 = b & 0x3Fu8
+                if flag == 0x00u8 {
+                    pgs_emit_run_rgba(mut dec, low6.to_u64(), 0u8, palette, mut out_rgba)?
+                    dec.state = 0u8
+                } else if flag == 0x40u8 {
+                    dec.pending_hi = low6
+                    dec.state = 2u8
+                } else if flag == 0x80u8 {
+                    dec.pending_hi = low6
+                    dec.state = 3u8
+                } else {
+                    dec.pending_hi = low6
+                    dec.state = 4u8
+                }
+            }
+        } else if st == 2u8 {
+            let count: u64 = (dec.pending_hi.to_u64() << 8u64) | b.to_u64()
+            pgs_emit_run_rgba(mut dec, count, 0u8, palette, mut out_rgba)?
+            dec.state = 0u8
+        } else if st == 3u8 {
+            pgs_emit_run_rgba(mut dec, dec.pending_hi.to_u64(), b, palette, mut out_rgba)?
+            dec.state = 0u8
+        } else if st == 4u8 {
+            dec.pending_lo = b
+            dec.state = 5u8
+        } else {
+            let count: u64 = (dec.pending_hi.to_u64() << 8u64) | dec.pending_lo.to_u64()
+            pgs_emit_run_rgba(mut dec, count, b, palette, mut out_rgba)?
+            dec.state = 0u8
+        }
+    }
+}
+
+/// Finish RGBA RLE decoding, zero-filling (with palette entry `0`) any omitted trailing rows.
+pub fn PgsRleDecoder.finish_rgba(
+    mut dec: PgsRleDecoder,
+    palette: [Rgba; 256],
+    mut out_rgba: [u8],
+) -> u64 fails { SubtitleError } {
+    if dec.state != 0u8 {
+        fail .InvalidRleData
+    }
+    let npix: u64 = checked_mul_u64(dec.width, dec.height)?
+    let nbytes: u64 = checked_mul_u64(npix, 4u64)?
+    if out_rgba.len() < nbytes {
+        fail .BufferTooSmall { needed: nbytes, provided: out_rgba.len() }
+    }
+    while dec.y < dec.height {
+        pgs_emit_eol_rgba(mut dec, palette, mut out_rgba)?
+    }
+    nbytes
+}
+
+/// Decode a complete PGS 8-bit RLE buffer into caller indexed buffer `out[0..width*height]`.
+/// Returns `width * height`. Zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn decode_pgs_rle_into(
+    rle: [u8],
+    width: u16,
+    height: u16,
+    mut out: [u8],
+) -> u64 fails { SubtitleError } {
+    let dec: PgsRleDecoder = PgsRleDecoder.new(width, height)
+    dec.feed_indexed(rle, mut out)?
+    dec.finish_indexed(mut out)?
+}
+
+/// Decode a complete PGS 8-bit RLE buffer directly into caller RGBA32 buffer
+/// `out_rgba[0..width*height*4]`. Returns `width * height * 4`. Zero heap allocations.
+pub fn decode_pgs_rle_rgba_into(
+    rle: [u8],
+    width: u16,
+    height: u16,
+    palette: [Rgba; 256],
+    mut out_rgba: [u8],
+) -> u64 fails { SubtitleError } {
+    let dec: PgsRleDecoder = PgsRleDecoder.new(width, height)
+    dec.feed_rgba(rle, palette, mut out_rgba)?
+    dec.finish_rgba(palette, mut out_rgba)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Display Set Grouper (`PgsDisplaySet`, `DisplaySetIter`)
+// ---------------------------------------------------------------------------
+
+/// A complete Blu-ray PGS Display Set (`PCS` + optional `WDS` + `PDS*` + `ODS*` + `END`),
+/// storing zero-copy byte bounds into the parent `.sup` buffer (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct PgsDisplaySet {
+    pub pts_90k: u32
+    pub dts_90k: u32
+    pub start_offset: u64
+    pub end_offset: u64
+    pub pcs_seg: PgsSegmentHeader
+    pub has_wds: bool
+    pub wds_seg: PgsSegmentHeader
+    pub pds_count: u16
+    pub ods_count: u16
+    pub segment_count: u16
+}
+
+/// Iterate over all segments inside this Display Set with zero heap allocations.
+@inline(always)
+pub fn PgsDisplaySet.segments(ds: PgsDisplaySet, data: [u8]) -> PgsSegmentIter from { data } {
+    PgsSegmentIter.with_range(data, ds.start_offset, ds.end_offset)
+}
+
+/// Parse the `PCS` header of this Display Set.
+@inline(always)
+pub fn PgsDisplaySet.pcs(ds: PgsDisplaySet, data: [u8]) -> PgsPcs fails { SubtitleError } {
+    parse_pgs_pcs(ds.pcs_seg, data)?
+}
+
+/// Parse the optional `WDS` header of this Display Set.
+pub fn PgsDisplaySet.wds(ds: PgsDisplaySet, data: [u8]) -> Option<PgsWds> fails { SubtitleError } {
+    if ds.has_wds {
+        .Some(parse_pgs_wds(ds.wds_seg, data)?)
+    } else {
+        .None
+    }
+}
+
+/// Apply every `PDS` segment in this Display Set matching `palette_id` into `table`
+/// using `matrix`. Returns the total number of palette entries applied. Zero heap allocations.
+pub fn PgsDisplaySet.apply_palette(
+    ds: PgsDisplaySet,
+    data: [u8],
+    palette_id: u8,
+    matrix: ColorMatrix,
+    mut table: [Rgba; 256],
+) -> u16 fails { SubtitleError } {
+    let it: PgsSegmentIter = ds.segments(data)
+    let total: u16 = 0u16
+    loop {
+        let .Some(seg) = it.next()? else { break }
+        if seg.seg_type == .Pds {
+            let pds: PgsPds = parse_pgs_pds(seg, data)?
+            if pds.palette_id == palette_id {
+                total += apply_pds_to_rgba_table(pds, data, matrix, mut table)?
+            }
+        }
+    }
+    total
+}
+
+/// Decode all ODS fragments (single or multi-fragment) for `object_id` in this Display Set
+/// into caller indexed buffer `out`. Returns `(width, height)`. Zero heap allocations.
+pub fn PgsDisplaySet.decode_object_into(
+    ds: PgsDisplaySet,
+    data: [u8],
+    object_id: u16,
+    mut out: [u8],
+) -> (u16, u16) fails { SubtitleError } {
+    let it: PgsSegmentIter = ds.segments(data)
+    let started: bool = false
+    let finished: bool = false
+    let width: u16 = 0u16
+    let height: u16 = 0u16
+    let dec: PgsRleDecoder = PgsRleDecoder.new(0u16, 0u16)
+
+    loop {
+        let .Some(seg) = it.next()? else { break }
+        if seg.seg_type != .Ods {
+            continue
+        }
+        let ods: PgsOds = parse_pgs_ods(seg, data)?
+        if ods.object_id != object_id {
+            continue
+        }
+        if ods.sequence.is_first() {
+            if started {
+                fail .InvalidPgsOdsSequence { flag: ods.sequence.to_byte() }
+            }
+            started = true
+            width = ods.width
+            height = ods.height
+            dec = PgsRleDecoder.new(width, height)
+        } else if !started || finished {
+            fail .InvalidPgsOdsSequence { flag: ods.sequence.to_byte() }
+        }
+        dec.feed_indexed(ods.rle_bytes(data), mut out)?
+        if ods.sequence.is_last() {
+            finished = true
+            break
+        }
+    }
+    if !started {
+        fail .PgsObjectNotFound { object_id }
+    }
+    if !finished {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_ODS }
+    }
+    let _ = dec.finish_indexed(mut out)?
+    (width, height)
+}
+
+/// Decode all ODS fragments for `object_id` directly into caller RGBA32 buffer `out_rgba`.
+/// Returns `(width, height)`. Zero heap allocations.
+pub fn PgsDisplaySet.decode_object_rgba_into(
+    ds: PgsDisplaySet,
+    data: [u8],
+    object_id: u16,
+    palette: [Rgba; 256],
+    mut out_rgba: [u8],
+) -> (u16, u16) fails { SubtitleError } {
+    let it: PgsSegmentIter = ds.segments(data)
+    let started: bool = false
+    let finished: bool = false
+    let width: u16 = 0u16
+    let height: u16 = 0u16
+    let dec: PgsRleDecoder = PgsRleDecoder.new(0u16, 0u16)
+
+    loop {
+        let .Some(seg) = it.next()? else { break }
+        if seg.seg_type != .Ods {
+            continue
+        }
+        let ods: PgsOds = parse_pgs_ods(seg, data)?
+        if ods.object_id != object_id {
+            continue
+        }
+        if ods.sequence.is_first() {
+            if started {
+                fail .InvalidPgsOdsSequence { flag: ods.sequence.to_byte() }
+            }
+            started = true
+            width = ods.width
+            height = ods.height
+            dec = PgsRleDecoder.new(width, height)
+        } else if !started || finished {
+            fail .InvalidPgsOdsSequence { flag: ods.sequence.to_byte() }
+        }
+        dec.feed_rgba(ods.rle_bytes(data), palette, mut out_rgba)?
+        if ods.sequence.is_last() {
+            finished = true
+            break
+        }
+    }
+    if !started {
+        fail .PgsObjectNotFound { object_id }
+    }
+    if !finished {
+        fail .InvalidPgsSegment { seg_type: PGS_SEG_ODS }
+    }
+    let _ = dec.finish_rgba(palette, mut out_rgba)?
+    (width, height)
+}
+
+/// Zero-allocation iterator grouping Blu-ray PGS `.sup` segments into complete
+/// `PgsDisplaySet` units (`PCS` ... `END`).
+@derive(Copy, Eq)
+pub struct DisplaySetIter {
+    pub seg_iter: PgsSegmentIter
+}
+
+@inline(always)
+pub fn DisplaySetIter.new(data: [u8]) -> DisplaySetIter from { data } {
+    DisplaySetIter { seg_iter: PgsSegmentIter.new(data) }
+}
+
+/// Advance to the next complete `PgsDisplaySet`, or `.None` at EOF. Zero heap allocations.
+pub fn DisplaySetIter.next(mut it: DisplaySetIter) -> Option<PgsDisplaySet> fails { SubtitleError } {
+    let start_offset: u64 = it.seg_iter.pos
+    let .Some(first) = it.seg_iter.next()? else {
+        return .None
+    }
+    if first.seg_type != .Pcs {
+        fail .IncompleteDisplaySet
+    }
+    let _ = parse_pgs_pcs(first, it.seg_iter.data)?
+
+    let has_wds: bool = false
+    let wds_seg: PgsSegmentHeader = first
+    let pds_count: u16 = 0u16
+    let ods_count: u16 = 0u16
+    let segment_count: u16 = 1u16
+
+    loop {
+        let .Some(seg) = it.seg_iter.next()? else {
+            fail .IncompleteDisplaySet
+        }
+        segment_count += 1u16
+        match seg.seg_type {
+            .End => {
+                if seg.payload_len != 0u16 {
+                    fail .InvalidPgsSegment { seg_type: PGS_SEG_END }
+                }
+                return .Some(PgsDisplaySet {
+                    pts_90k: first.pts_90k,
+                    dts_90k: first.dts_90k,
+                    start_offset,
+                    end_offset: it.seg_iter.pos,
+                    pcs_seg: first,
+                    has_wds,
+                    wds_seg,
+                    pds_count,
+                    ods_count,
+                    segment_count,
+                })
+            }
+            .Wds => {
+                let _ = parse_pgs_wds(seg, it.seg_iter.data)?
+                has_wds = true
+                wds_seg = seg
+            }
+            .Pds => {
+                let _ = parse_pgs_pds(seg, it.seg_iter.data)?
+                pds_count += 1u16
+            }
+            .Ods => {
+                let _ = parse_pgs_ods(seg, it.seg_iter.data)?
+                ods_count += 1u16
+            }
+            .Pcs => {
+                fail .IncompleteDisplaySet
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PGS 8-bit RLE Encoder & Canonical `PgsWriter`
+// ---------------------------------------------------------------------------
+
+/// Encode an 8-bit indexed image (`pixels[0..width*height]`) using Blu-ray PGS 8-bit RLE.
+pub fn encode_pgs_rle(pixels: [u8], width: u16, height: u16) -> Vec<u8> fails { SubtitleError } {
+    let w: u64 = width.to_u64()
+    let h: u64 = height.to_u64()
+    let expected: u64 = checked_mul_u64(w, h)?
+    if w == 0u64 || h == 0u64 || pixels.len() != expected {
+        fail .InvalidWriterInput
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(expected / 2u64 + (h * 2u64) + 16u64)
+    let y: u64 = 0u64
+    while y < h {
+        let row_off: u64 = y * w
+        let x: u64 = 0u64
+        while x < w {
+            let color: u8 = pixels[row_off + x]
+            let run: u64 = 1u64
+            while x + run < w && run < 16383u64 && pixels[row_off + x + run] == color {
+                run += 1u64
+            }
+            if color == 0u8 {
+                if run <= 63u64 {
+                    b.push_byte(0x00u8)
+                    b.push_byte(run.to_u8())
+                } else {
+                    b.push_byte(0x00u8)
+                    b.push_byte((0x40u64 | (run >> 8u64)).to_u8())
+                    b.push_byte((run & 0xFFu64).to_u8())
+                }
+            } else if run == 1u64 {
+                b.push_byte(color)
+            } else if run == 2u64 {
+                b.push_byte(color)
+                b.push_byte(color)
+            } else if run <= 63u64 {
+                b.push_byte(0x00u8)
+                b.push_byte((0x80u64 | run).to_u8())
+                b.push_byte(color)
+            } else {
+                b.push_byte(0x00u8)
+                b.push_byte((0xC0u64 | (run >> 8u64)).to_u8())
+                b.push_byte((run & 0xFFu64).to_u8())
+                b.push_byte(color)
+            }
+            x += run
+        }
+        // End of line marker (`00 00`).
+        b.push_byte(0x00u8)
+        b.push_byte(0x00u8)
+        y += 1u64
+    }
+    b.into_vec()
+}
+
+/// Configuration for emitting a `PCS` (`0x16`) segment via `PgsWriter`.
+@derive(Copy, Eq, Show)
+pub struct PgsPcsConfig {
+    pub video_width: u16
+    pub video_height: u16
+    pub frame_rate: u8
+    pub composition_number: u16
+    pub state: PgsCompositionState
+    pub palette_update: bool
+    pub palette_id: u8
+}
+
+/// Canonical Blu-ray PGS (`.sup`) binary writer over `std.bytes.Bytes`.
+pub struct PgsWriter {
+    pub buf: std.bytes.Bytes
+}
+
+pub fn PgsWriter.new() -> PgsWriter {
+    PgsWriter { buf: std.bytes.Bytes.with_capacity(4096u64) }
+}
+
+priv fn PgsWriter.write_header(
+    mut w: PgsWriter,
+    pts_90k: u32,
+    dts_90k: u32,
+    seg_type: PgsSegmentType,
+    payload_len: u16,
+) {
+    w.buf.push_byte(PGS_MAGIC_0)
+    w.buf.push_byte(PGS_MAGIC_1)
+    w.buf.push_u32_be(pts_90k)
+    w.buf.push_u32_be(dts_90k)
+    w.buf.push_byte(seg_type.to_byte())
+    w.buf.push_u16_be(payload_len)
+}
+
+/// Emit a Presentation Composition Segment (`0x16` PCS).
+pub fn PgsWriter.write_pcs(
+    mut w: PgsWriter,
+    pts_90k: u32,
+    dts_90k: u32,
+    cfg: PgsPcsConfig,
+    objects: [PgsCompositionObject],
+) fails { SubtitleError } {
+    if objects.len() > 255u64 {
+        fail .InvalidWriterInput
+    }
+    let plen: u64 = 11u64
+    let i: u64 = 0u64
+    while i < objects.len() {
+        plen += if objects[i].cropped { 16u64 } else { 8u64 }
+        i += 1u64
+    }
+    if plen > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    w.write_header(pts_90k, dts_90k, .Pcs, plen.to_u16())
+    w.buf.push_u16_be(cfg.video_width)
+    w.buf.push_u16_be(cfg.video_height)
+    w.buf.push_byte(cfg.frame_rate)
+    w.buf.push_u16_be(cfg.composition_number)
+    w.buf.push_byte(cfg.state.to_byte())
+    w.buf.push_byte(if cfg.palette_update { 0x80u8 } else { 0x00u8 })
+    w.buf.push_byte(cfg.palette_id)
+    w.buf.push_byte(objects.len().to_u8())
+
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let obj: PgsCompositionObject = objects[oi]
+        w.buf.push_u16_be(obj.object_id)
+        w.buf.push_byte(obj.window_id)
+        let flags: u8 = (if obj.cropped { 0x80u8 } else { 0x00u8 })
+            | (if obj.forced { 0x40u8 } else { 0x00u8 })
+        w.buf.push_byte(flags)
+        w.buf.push_u16_be(obj.x)
+        w.buf.push_u16_be(obj.y)
+        if obj.cropped {
+            w.buf.push_u16_be(obj.crop_x)
+            w.buf.push_u16_be(obj.crop_y)
+            w.buf.push_u16_be(obj.crop_width)
+            w.buf.push_u16_be(obj.crop_height)
+        }
+        oi += 1u64
+    }
+}
+
+/// Emit a Window Definition Segment (`0x17` WDS).
+pub fn PgsWriter.write_wds(
+    mut w: PgsWriter,
+    pts_90k: u32,
+    dts_90k: u32,
+    windows: [PgsWindow],
+) fails { SubtitleError } {
+    if windows.len() > 255u64 {
+        fail .InvalidWriterInput
+    }
+    let plen: u64 = 1u64 + (windows.len() * 9u64)
+    if plen > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    w.write_header(pts_90k, dts_90k, .Wds, plen.to_u16())
+    w.buf.push_byte(windows.len().to_u8())
+    let i: u64 = 0u64
+    while i < windows.len() {
+        let win: PgsWindow = windows[i]
+        w.buf.push_byte(win.window_id)
+        w.buf.push_u16_be(win.x)
+        w.buf.push_u16_be(win.y)
+        w.buf.push_u16_be(win.width)
+        w.buf.push_u16_be(win.height)
+        i += 1u64
+    }
+}
+
+/// Emit a Palette Definition Segment (`0x14` PDS).
+pub fn PgsWriter.write_pds(
+    mut w: PgsWriter,
+    pts_90k: u32,
+    dts_90k: u32,
+    palette_id: u8,
+    palette_version: u8,
+    entries: [PgsPaletteEntry],
+) fails { SubtitleError } {
+    let plen: u64 = 2u64 + (entries.len() * 5u64)
+    if plen > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    w.write_header(pts_90k, dts_90k, .Pds, plen.to_u16())
+    w.buf.push_byte(palette_id)
+    w.buf.push_byte(palette_version)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: PgsPaletteEntry = entries[i]
+        w.buf.push_byte(e.id)
+        w.buf.push_byte(e.color.y)
+        w.buf.push_byte(e.color.cr)
+        w.buf.push_byte(e.color.cb)
+        w.buf.push_byte(e.color.a)
+        i += 1u64
+    }
+}
+
+/// Emit one or more Object Definition Segments (`0x15` ODS) for a bitmap (`pixels[0..width*height]`),
+/// automatically fragmenting across `First` / `Intermediate` / `Last` segments when the RLE payload
+/// exceeds `max_rle_fragment` (clamped to `<= 65524`).
+pub fn PgsWriter.write_ods(
+    mut w: PgsWriter,
+    pts_90k: u32,
+    dts_90k: u32,
+    object_id: u16,
+    object_version: u8,
+    width: u16,
+    height: u16,
+    pixels: [u8],
+    max_rle_fragment: u16,
+) fails { SubtitleError } {
+    if max_rle_fragment < 1u16 {
+        fail .InvalidWriterInput
+    }
+    let rle_vec: Vec<u8> = encode_pgs_rle(pixels, width, height)?
+    let rle: [u8] = rle_vec.view_of()
+    let total_data_len: u64 = 4u64 + rle.len()
+    if total_data_len > 0x00FF_FFFFu64 {
+        fail .InvalidWriterInput
+    }
+
+    let first_cap: u64 = if max_rle_fragment > 65524u16 { 65524u64 } else { max_rle_fragment.to_u64() }
+    let cont_cap: u64 = if max_rle_fragment > 65531u16 { 65531u64 } else { max_rle_fragment.to_u64() }
+
+    if rle.len() <= first_cap {
+        let plen: u16 = (11u64 + rle.len()).to_u16()
+        w.write_header(pts_90k, dts_90k, .Ods, plen)
+        w.buf.push_u16_be(object_id)
+        w.buf.push_byte(object_version)
+        w.buf.push_byte(PGS_ODS_FIRST_AND_LAST)
+        w.buf.push_u24_be(total_data_len.to_u32())
+        w.buf.push_u16_be(width)
+        w.buf.push_u16_be(height)
+        w.buf.push_bytes(rle)
+        return
+    }
+
+    // Fragmented ODS: First -> Intermediate* -> Last
+    let off: u64 = 0u64
+    let is_first: bool = true
+    while off < rle.len() {
+        let cap: u64 = if is_first { first_cap } else { cont_cap }
+        let rem: u64 = rle.len() - off
+        let chunk_len: u64 = if rem < cap { rem } else { cap }
+        let is_last: bool = (off + chunk_len) == rle.len()
+        if is_first {
+            let plen: u16 = (11u64 + chunk_len).to_u16()
+            w.write_header(pts_90k, dts_90k, .Ods, plen)
+            w.buf.push_u16_be(object_id)
+            w.buf.push_byte(object_version)
+            w.buf.push_byte(PGS_ODS_FIRST)
+            w.buf.push_u24_be(total_data_len.to_u32())
+            w.buf.push_u16_be(width)
+            w.buf.push_u16_be(height)
+            w.buf.push_bytes(rle[off..off + chunk_len])
+            is_first = false
+        } else {
+            let plen: u16 = (4u64 + chunk_len).to_u16()
+            w.write_header(pts_90k, dts_90k, .Ods, plen)
+            w.buf.push_u16_be(object_id)
+            w.buf.push_byte(object_version)
+            w.buf.push_byte(if is_last { PGS_ODS_LAST } else { PGS_ODS_INTERMEDIATE })
+            w.buf.push_bytes(rle[off..off + chunk_len])
+        }
+        off += chunk_len
+    }
+}
+
+/// Emit an End of Display Set Segment (`0x80` END, 0-byte payload).
+pub fn PgsWriter.write_end(mut w: PgsWriter, pts_90k: u32, dts_90k: u32) {
+    w.write_header(pts_90k, dts_90k, .End, 0u16)
+}
+
+/// Finalize and return the complete Blu-ray `.sup` byte vector.
+pub fn PgsWriter.finish(move w: PgsWriter) -> Vec<u8> {
+    w.buf.into_vec()
+}

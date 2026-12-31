@@ -1,0 +1,430 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `IdxEntryIter`,
+/// `parse_idx_header`, `PsPesIter`, `SpuStreamIter`, `decode_spu_into`,
+/// `decode_spu_rgba_into`, `PgsSegmentIter`, `DisplaySetIter`, `decode_pgs_rle_into`,
+/// and `decode_pgs_rle_rgba_into`, plus `std.Tape` property round-trips and
+/// zero-trap fuzzing over arbitrary and mutated inputs.
+namespace vobsub_pgs
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_idx_scan(idx_bytes: [u8]) -> u64 fails { SubtitleError } {
+    let hdr: IdxHeader = parse_idx_header(idx_bytes)?
+    let acc: u64 = hdr.size_width.to_u64() + hdr.size_height.to_u64() + hdr.palette[1u64].to_u32().to_u64()
+    let it: IdxEntryIter = IdxEntryIter.new(idx_bytes)
+    loop {
+        let .Some(e) = it.next()? else { break }
+        acc = (acc * 0x0100_0000_01b3u64) ^ e.timestamp_ms.to_u64() ^ e.filepos ^ e.track_index.to_u64()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_vobsub_decode(
+    sub_bytes: [u8],
+    pal16: [Rgb; 16],
+    mut reassembly: [u8],
+    mut pix_buf: [u8],
+    mut rgba_buf: [u8],
+) -> u64 fails { SubtitleError } {
+    let acc: u64 = 0xcbf2_9ce4_8422_2325u64
+    let it: SpuStreamIter = SpuStreamIter.new(sub_bytes)
+    loop {
+        let .Some(pkt) = it.next_into(mut reassembly)? else { break }
+        let npix: u64 = decode_spu_stream_into(pkt, sub_bytes, reassembly, mut pix_buf)?
+        let nrgba: u64 = decode_spu_stream_rgba_into(pkt, sub_bytes, reassembly, pal16, mut rgba_buf)?
+        acc = acc ^ pkt.start_time_vobsub_ms() ^ npix ^ nrgba
+        let i: u64 = 0u64
+        while i < npix {
+            acc = (acc * 0x0100_0000_01b3u64) ^ pix_buf[i].to_u64() ^ rgba_buf[i * 4u64 + 3u64].to_u64()
+            i += 1u64
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_pgs_decode(
+    sup_bytes: [u8],
+    mut pal_table: [Rgba; 256],
+    mut pix_buf: [u8],
+    mut rgba_buf: [u8],
+) -> u64 fails { SubtitleError } {
+    let acc: u64 = 0xcbf2_9ce4_8422_2325u64
+    // First pass: raw segment scan
+    let sit: PgsSegmentIter = PgsSegmentIter.new(sup_bytes)
+    let seg_count: u64 = 0u64
+    loop {
+        let .Some(seg) = sit.next()? else { break }
+        acc = acc ^ seg.pts_90k.to_u64() ^ seg.payload_len.to_u64()
+        seg_count += 1u64
+    }
+    // Second pass: DisplaySet grouping + palette + fragmented ODS decode (indexed & RGBA)
+    let dsi: DisplaySetIter = DisplaySetIter.new(sup_bytes)
+    loop {
+        let .Some(ds) = dsi.next()? else { break }
+        let pcs: PgsPcs = ds.pcs(sup_bytes)?
+        let mat: ColorMatrix = ColorMatrix.for_video_height(pcs.video_height)
+        let _ = ds.apply_palette(sup_bytes, pcs.palette_id, mat, mut pal_table)?
+        let oit: PgsCompObjectIter = pcs.objects(sup_bytes)
+        loop {
+            let .Some(obj) = oit.next()? else { break }
+            let (w, h) = ds.decode_object_into(sup_bytes, obj.object_id, mut pix_buf)?
+            let (rw, rh) = ds.decode_object_rgba_into(sup_bytes, obj.object_id, pal_table, mut rgba_buf)?
+            acc = acc ^ w.to_u64() ^ h.to_u64() ^ rw.to_u64() ^ rh.to_u64()
+            let npix: u64 = w.to_u64() * h.to_u64()
+            let i: u64 = 0u64
+            while i < npix {
+                acc = (acc * 0x0100_0000_01b3u64) ^ pix_buf[i].to_u64() ^ rgba_buf[i * 4u64].to_u64()
+                i += 1u64
+            }
+        }
+    }
+    acc ^ seg_count
+}
+
+test "budget_zero_alloc_vobsub_idx_and_sub_single_and_multi_pes" {
+    let hdr: IdxHeader = IdxHeader.default_val()
+    hdr.has_palette = true
+    let w: VobSubWriter = VobSubWriter.new(hdr, "en", 0u16, true)
+
+    let bmp0: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        bmp0[i] = ((i * 5u64 + 1u64) & 3u64).to_u8()
+        i += 1u64
+    }
+    // Single-PES subtitle
+    let _ = w.add_subtitle(
+        VobSubEntryConfig.new(
+            90_000u64,
+            .Some(120u16),
+            false,
+            Coordinates.from_rect(40u16, 400u16, 32u16, 8u16)?,
+            [1u8, 2u8, 3u8, 0u8],
+            [15u8, 15u8, 12u8, 0u8],
+        ),
+        bmp0,
+    )?
+    // Multi-PES subtitle (`max_pes_payload = 32`)
+    let _ = w.add_subtitle(
+        VobSubEntryConfig {
+            pts_90k: 270_000u64,
+            start_delay: 0u16,
+            stop_delay: .Some(180u16),
+            forced: true,
+            coords: Coordinates.from_rect(60u16, 410u16, 32u16, 8u16)?,
+            palette: [4u8, 5u8, 6u8, 0u8],
+            alpha: [15u8, 10u8, 5u8, 0u8],
+            substream_id: 0x20u8,
+            max_pes_payload: 32u16,
+        },
+        bmp0,
+    )?
+    let pair: VobSubPair = w.finish()
+
+    let idx_acc: u64 = zero_alloc_idx_scan(pair.idx.view_of())?
+    assert idx_acc != 0u64
+
+    let reassembly: [u8; 2048] = [0u8; 2048]
+    let pix_buf: [u8; 256] = [0u8; 256]
+    let rgba_buf: [u8; 1024] = [0u8; 1024]
+    let sub_acc: u64 = zero_alloc_vobsub_decode(
+        pair.sub.view_of(),
+        hdr.palette,
+        mut reassembly,
+        mut pix_buf,
+        mut rgba_buf,
+    )?
+    assert sub_acc != 0u64
+}
+
+test "budget_zero_alloc_pgs_stream_and_fragmented_rle" {
+    let w: PgsWriter = PgsWriter.new()
+    let objs: [PgsCompositionObject; 1] = [
+        PgsCompositionObject {
+            object_id: 7u16,
+            window_id: 0u8,
+            cropped: false,
+            forced: true,
+            x: 100u16,
+            y: 900u16,
+            crop_x: 0u16,
+            crop_y: 0u16,
+            crop_width: 0u16,
+            crop_height: 0u16,
+        },
+    ]
+    w.write_pcs(90_000u32, 0u32, PgsPcsConfig {
+        video_width: 1920u16,
+        video_height: 1080u16,
+        frame_rate: 0x10u8,
+        composition_number: 0u16,
+        state: .EpochStart,
+        palette_update: false,
+        palette_id: 0u8,
+    }, objs)?
+    w.write_wds(90_000u32, 0u32, [PgsWindow { window_id: 0u8, x: 100u16, y: 900u16, width: 32u16, height: 8u16 }])?
+    w.write_pds(90_000u32, 0u32, 0u8, 0u8, [
+        PgsPaletteEntry { id: 0u8, color: YCrCbA { y: 16u8, cr: 128u8, cb: 128u8, a: 0u8 } },
+        PgsPaletteEntry { id: 1u8, color: YCrCbA { y: 235u8, cr: 128u8, cb: 128u8, a: 255u8 } },
+        PgsPaletteEntry { id: 2u8, color: YCrCbA { y: 180u8, cr: 200u8, cb: 90u8, a: 192u8 } },
+    ])?
+    let bmp: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        bmp[i] = (i % 3u64).to_u8()
+        i += 1u64
+    }
+    w.write_ods(90_000u32, 0u32, 7u16, 0u8, 32u16, 8u16, bmp, 11u16)?
+    w.write_end(90_000u32, 0u32)
+    let sup: Vec<u8> = w.finish()
+
+    let pal_table: [Rgba; 256] = [Rgba.transparent(); 256]
+    let pix_buf: [u8; 256] = [0u8; 256]
+    let rgba_buf: [u8; 1024] = [0u8; 1024]
+    let acc: u64 = zero_alloc_pgs_decode(sup.view_of(), mut pal_table, mut pix_buf, mut rgba_buf)?
+    assert acc != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+test "property_dvd_spu_rle_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: u16 = (2u64 + t.pick(80u64)).to_u16()
+    let h: u16 = (2u64 + t.pick(12u64)).to_u16()
+    let npix: u64 = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.filled<u8>(npix, 0u8)
+    let idx: u64 = 0u64
+    while idx < npix {
+        let color: u8 = t.pick(4u64).to_u8()
+        let run: u64 = 1u64 + t.pick(24u64)
+        let r: u64 = 0u64
+        while r < run && idx < npix {
+            pixels[idx] = color
+            idx += 1u64
+            r += 1u64
+        }
+    }
+
+    let coords: Coordinates = Coordinates.from_rect(t.pick(200u64).to_u16(), t.pick(200u64).to_u16(), w, h)?
+    let forced: bool = t.pick(2u64) == 1u64
+    let max_pes: u16 = (24u64 + t.pick(128u64)).to_u16()
+    let cfg: VobSubEntryConfig = VobSubEntryConfig {
+        pts_90k: (1u64 + t.pick(1000u64)) * 900u64,
+        start_delay: 0u16,
+        stop_delay: .Some((50u64 + t.pick(300u64)).to_u16()),
+        forced,
+        coords,
+        palette: [t.pick(16u64).to_u8(), t.pick(16u64).to_u8(), t.pick(16u64).to_u8(), 0u8],
+        alpha: [15u8, t.pick(16u64).to_u8(), t.pick(16u64).to_u8(), 0u8],
+        substream_id: (0x20u64 + t.pick(4u64)).to_u8(),
+        max_pes_payload: max_pes,
+    }
+
+    let hdr: IdxHeader = IdxHeader.default_val()
+    hdr.has_palette = true
+    let writer: VobSubWriter = VobSubWriter.new(hdr, "en", 0u16, t.pick(2u64) == 1u64)
+    let _ = writer.add_subtitle(cfg, pixels.view_of())?
+    let pair: VobSubPair = writer.finish()
+
+    let subs: Vec<DecodedVobSub> = demux_vobsub(pair.sub.view_of())?
+    assert subs.len() == 1u64
+    assert subs[0u64].packet.forced == forced
+    assert subs[0u64].packet.coords == coords
+    assert subs[0u64].packet.palette == cfg.palette
+    assert subs[0u64].packet.alpha == cfg.alpha
+    assert subs[0u64].raw_image.len() == npix
+    let k: u64 = 0u64
+    while k < npix {
+        assert subs[0u64].raw_image[k] == pixels[k]
+        k += 1u64
+    }
+}
+
+test "property_pgs_rle_and_fragmented_ods_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: u16 = (1u64 + t.pick(96u64)).to_u16()
+    let h: u16 = (1u64 + t.pick(12u64)).to_u16()
+    let npix: u64 = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.filled<u8>(npix, 0u8)
+    let idx: u64 = 0u64
+    while idx < npix {
+        let color: u8 = if t.pick(3u64) == 0u64 { 0u8 } else { (1u64 + t.pick(255u64)).to_u8() }
+        let run: u64 = 1u64 + t.pick(80u64)
+        let r: u64 = 0u64
+        while r < run && idx < npix {
+            pixels[idx] = color
+            idx += 1u64
+            r += 1u64
+        }
+    }
+
+    let frag_cap: u16 = (3u64 + t.pick(32u64)).to_u16()
+    let pw: PgsWriter = PgsWriter.new()
+    pw.write_pcs(90_000u32, 0u32, PgsPcsConfig {
+        video_width: 1920u16, video_height: 1080u16, frame_rate: 0x10u8,
+        composition_number: 0u16, state: .EpochStart, palette_update: false, palette_id: 0u8,
+    }, [PgsCompositionObject {
+        object_id: 0u16, window_id: 0u8, cropped: false, forced: false,
+        x: 0u16, y: 0u16, crop_x: 0u16, crop_y: 0u16, crop_width: 0u16, crop_height: 0u16,
+    }])?
+    pw.write_ods(90_000u32, 0u32, 0u16, 0u8, w, h, pixels.view_of(), frag_cap)?
+    pw.write_end(90_000u32, 0u32)
+    let sup: Vec<u8> = pw.finish()
+
+    let dsi: DisplaySetIter = DisplaySetIter.new(sup.view_of())
+    let .Some(ds) = dsi.next()? else { assert false }
+    assert dsi.next()? is .None
+    let out: Vec<u8> = Vec.filled<u8>(npix, 0u8)
+    let (dw, dh) = ds.decode_object_into(sup.view_of(), 0u16, mut out.items.slice_mut(0u64, npix))?
+    assert dw == w && dh == h
+    let k: u64 = 0u64
+    while k < npix {
+        assert out[k] == pixels[k]
+        k += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests on Arbitrary & Mutated Streams
+// ---------------------------------------------------------------------------
+
+test "fuzz_vobsub_and_pgs_parsers_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(128u64)
+    let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    let i: u64 = 0u64
+    while i < len {
+        buf[i] = t.pick(256u64).to_u8()
+        i += 1u64
+    }
+    let slice: [u8] = buf.view_of()
+
+    // 1. `.idx` parsers
+    let _ = try parse_idx_header(slice)
+    let _ = try parse_idx(slice)
+    let idx_it: IdxEntryIter = IdxEntryIter.new(slice)
+    let steps: u64 = 0u64
+    while steps < 32u64 {
+        let r: Result<Option<IdxEntry>, SubtitleError> = try idx_it.next()
+        match r {
+            .Ok(.Some(_)) => { steps += 1u64 }
+            _ => { break }
+        }
+    }
+
+    // 2. MPEG-2 PS / SPU parsers & RLE
+    let _ = try parse_spu_packet(slice, 0u64, 0x20u8, 0u64)
+    let scratch: [u8; 512] = [0u8; 512]
+    let pix: [u8; 512] = [0u8; 512]
+    let spu_it: SpuStreamIter = SpuStreamIter.new(slice)
+    let s2: u64 = 0u64
+    while s2 < 16u64 {
+        let r: Result<Option<SpuPacket>, SubtitleError> = try spu_it.next_into(mut scratch)
+        match r {
+            .Ok(.Some(pkt)) => {
+                let _ = try decode_spu_stream_into(pkt, slice, scratch, mut pix)
+                s2 += 1u64
+            }
+            _ => { break }
+        }
+    }
+
+    // 3. Blu-ray PGS parsers & RLE
+    let _ = try decode_pgs_rle_into(slice, 16u16, 16u16, mut pix)
+    let dsi: DisplaySetIter = DisplaySetIter.new(slice)
+    let s3: u64 = 0u64
+    while s3 < 16u64 {
+        let r: Result<Option<PgsDisplaySet>, SubtitleError> = try dsi.next()
+        match r {
+            .Ok(.Some(ds)) => {
+                let _ = try ds.decode_object_into(slice, 0u16, mut pix)
+                s3 += 1u64
+            }
+            _ => { break }
+        }
+    }
+    assert true
+}
+
+test "fuzz_mutated_valid_vobsub_and_pgs_streams_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Start from a real valid VobSub + PGS stream and inject random bit flips & truncations.
+    let hdr: IdxHeader = IdxHeader.default_val()
+    hdr.has_palette = true
+    let vw: VobSubWriter = VobSubWriter.new(hdr, "en", 0u16, false)
+    let bmp: [u8; 64] = [1u8; 64]
+    let _ = vw.add_subtitle(
+        VobSubEntryConfig.new(90_000u64, .Some(100u16), false, Coordinates.from_rect(10u16, 10u16, 16u16, 4u16)?, [1u8, 2u8, 3u8, 0u8], [15u8, 15u8, 15u8, 0u8]),
+        bmp,
+    )?
+    let pair: VobSubPair = vw.finish()
+    let sub: Vec<u8> = pair.sub
+
+    // Mutate 1..4 bytes and optionally truncate.
+    let flips: u64 = 1u64 + t.pick(4u64)
+    let f: u64 = 0u64
+    while f < flips && sub.len() > 0u64 {
+        let at: u64 = t.pick(sub.len())
+        sub[at] = t.pick(256u64).to_u8()
+        f += 1u64
+    }
+    let cut: u64 = if sub.len() > 0u64 { t.pick(sub.len() + 1u64) } else { 0u64 }
+    let sub_slice: [u8] = sub.view_of()[0u64..cut]
+    let reassembly: [u8; 1024] = [0u8; 1024]
+    let pix: [u8; 1024] = [0u8; 1024]
+    let it: SpuStreamIter = SpuStreamIter.new(sub_slice)
+    let steps: u64 = 0u64
+    while steps < 8u64 {
+        let r: Result<Option<SpuPacket>, SubtitleError> = try it.next_into(mut reassembly)
+        match r {
+            .Ok(.Some(pkt)) => {
+                let _ = try decode_spu_stream_into(pkt, sub_slice, reassembly, mut pix)
+                steps += 1u64
+            }
+            _ => { break }
+        }
+    }
+
+    // Same for PGS
+    let pw: PgsWriter = PgsWriter.new()
+    pw.write_pcs(90_000u32, 0u32, PgsPcsConfig {
+        video_width: 1920u16, video_height: 1080u16, frame_rate: 0x10u8,
+        composition_number: 0u16, state: .EpochStart, palette_update: false, palette_id: 0u8,
+    }, [PgsCompositionObject {
+        object_id: 0u16, window_id: 0u8, cropped: false, forced: false,
+        x: 0u16, y: 0u16, crop_x: 0u16, crop_y: 0u16, crop_width: 0u16, crop_height: 0u16,
+    }])?
+    pw.write_ods(90_000u32, 0u32, 0u16, 0u8, 16u16, 4u16, bmp, 12u16)?
+    pw.write_end(90_000u32, 0u32)
+    let sup: Vec<u8> = pw.finish()
+    let f2: u64 = 0u64
+    while f2 < flips && sup.len() > 0u64 {
+        let at: u64 = t.pick(sup.len())
+        sup[at] = t.pick(256u64).to_u8()
+        f2 += 1u64
+    }
+    let cut2: u64 = if sup.len() > 0u64 { t.pick(sup.len() + 1u64) } else { 0u64 }
+    let sup_slice: [u8] = sup.view_of()[0u64..cut2]
+    let dsi: DisplaySetIter = DisplaySetIter.new(sup_slice)
+    let s2: u64 = 0u64
+    while s2 < 8u64 {
+        let r: Result<Option<PgsDisplaySet>, SubtitleError> = try dsi.next()
+        match r {
+            .Ok(.Some(ds)) => {
+                let _ = try ds.decode_object_into(sup_slice, 0u16, mut pix)
+                s2 += 1u64
+            }
+            _ => { break }
+        }
+    }
+    assert true
+}

@@ -1,0 +1,416 @@
+/// Unit tests for Blu-ray Presentation Graphic Stream (PGS / `.sup`) binary
+/// framing, all 5 segment types (`PDS`, `ODS`, `PCS`, `WDS`, `END`), PGS 8-bit
+/// RLE (all 6 code forms + multi-fragment ODS streaming), `DisplaySetIter`,
+/// BT.709/BT.601 YCrCbA->RGBA palettes, and `PgsWriter` round-trips.
+namespace vobsub_pgs
+
+// ---------------------------------------------------------------------------
+// 1. PGS 8-bit RLE (All 6 Code Forms + Trailing Blank Row Zero-Fill)
+// ---------------------------------------------------------------------------
+
+test "pgs_rle_all_six_code_forms_and_round_trip" {
+    // 180x4 image exercising every PGS 8-bit RLE opcode:
+    // Row 0: 1px(c5), 2px(c9), 10px(c0 -> 00 0A), 70px(c0 -> 00 40 46), 20px(c42 -> 00 94 2A), 77px(c200 -> 00 C0 4D C8)
+    // Row 1: 180px(c0) -> long zero run (00 40 B4) + EOL (00 00)
+    // Row 2: 180px(c77) -> long non-zero run (00 C0 B4 4D) + EOL (00 00)
+    // Row 3: alternating 0 and 255
+    let w: u16 = 180u16
+    let h: u16 = 4u16
+    let pixels: [u8; 720] = [0u8; 720]
+
+    pixels[0u64] = 5u8
+    pixels[1u64] = 9u8
+    pixels[2u64] = 9u8
+    // 3..83 = 80 zeros (encodes as 00 40 50)
+    let x: u64 = 83u64
+    while x < 103u64 { pixels[x] = 42u8; x += 1u64 }
+    while x < 180u64 { pixels[x] = 200u8; x += 1u64 }
+
+    // Row 1 stays all 0
+    // Row 2 all 77
+    let x2: u64 = 0u64
+    while x2 < 180u64 { pixels[360u64 + x2] = 77u8; x2 += 1u64 }
+    // Row 3 alternating
+    let x3: u64 = 0u64
+    while x3 < 180u64 {
+        pixels[540u64 + x3] = if (x3 & 1u64) == 0u64 { 0u8 } else { 255u8 }
+        x3 += 1u64
+    }
+
+    let rle: Vec<u8> = encode_pgs_rle(pixels, w, h)?
+    let out: [u8; 720] = [99u8; 720]
+    let npix: u64 = decode_pgs_rle_into(rle.view_of(), w, h, mut out)?
+    assert npix == 720u64
+    let i: u64 = 0u64
+    while i < 720u64 {
+        assert out[i] == pixels[i]
+        i += 1u64
+    }
+
+    // Also test explicit hand-crafted RLE using short zero run (`00 03`) and omitted trailing row.
+    let hand_rle: [u8; 9] = [
+        0x07u8,             // 1 px of 7
+        0x00u8, 0x03u8,     // 3 px of 0
+        0x00u8, 0x82u8, 0x09u8, // 2 px of 9
+        0x00u8, 0x00u8,     // EOL (row 0 done; row 1 omitted -> zero-filled)
+        0x00u8,             // wait - remove extra trailing byte below
+    ]
+    let out2: [u8; 12] = [0xAAu8; 12]
+    let np2: u64 = decode_pgs_rle_into(hand_rle[0u64..8u64], 6u16, 2u16, mut out2)?
+    assert np2 == 12u64
+    assert out2[0u64] == 7u8 && out2[1u64] == 0u8 && out2[2u64] == 0u8 && out2[3u64] == 0u8
+    assert out2[4u64] == 9u8 && out2[5u64] == 9u8
+    assert out2[6u64] == 0u8 && out2[11u64] == 0u8
+
+    // Truncated escape sequence (`00` at EOF) must fail with InvalidRleData.
+    let r_bad: Result<u64, SubtitleError> = try decode_pgs_rle_into(hand_rle, 6u16, 2u16, mut out2)
+    assert r_bad == .Err(.InvalidRleData)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Full Blu-ray PGS Display Sets (PCS + WDS + PDS + Multi-Fragment ODS + END)
+// ---------------------------------------------------------------------------
+
+test "pgs_writer_and_display_set_full_round_trip_with_fragmented_ods" {
+    let w: PgsWriter = PgsWriter.new()
+    let pts0: u32 = 90_000u32
+    let dts0: u32 = 89_100u32
+
+    // Display Set 0: EpochStart, 2 objects (1 cropped + forced, 1 normal), 2 windows, PDS, multi-fragment ODS!
+    let objs0: [PgsCompositionObject; 2] = [
+        PgsCompositionObject {
+            object_id: 0u16,
+            window_id: 0u8,
+            cropped: true,
+            forced: true,
+            x: 640u16,
+            y: 900u16,
+            crop_x: 4u16,
+            crop_y: 2u16,
+            crop_width: 40u16,
+            crop_height: 12u16,
+        },
+        PgsCompositionObject {
+            object_id: 1u16,
+            window_id: 1u8,
+            cropped: false,
+            forced: false,
+            x: 700u16,
+            y: 960u16,
+            crop_x: 0u16,
+            crop_y: 0u16,
+            crop_width: 0u16,
+            crop_height: 0u16,
+        },
+    ]
+    w.write_pcs(
+        pts0,
+        dts0,
+        PgsPcsConfig {
+            video_width: 1920u16,
+            video_height: 1080u16,
+            frame_rate: 0x10u8,
+            composition_number: 0u16,
+            state: .EpochStart,
+            palette_update: false,
+            palette_id: 0u8,
+        },
+        objs0,
+    )?
+    let wins0: [PgsWindow; 2] = [
+        PgsWindow { window_id: 0u8, x: 640u16, y: 900u16, width: 64u16, height: 16u16 },
+        PgsWindow { window_id: 1u8, x: 700u16, y: 960u16, width: 32u16, height: 8u16 },
+    ]
+    w.write_wds(pts0, dts0, wins0)?
+
+    let pal_entries: [PgsPaletteEntry; 3] = [
+        PgsPaletteEntry { id: 0u8, color: YCrCbA { y: 16u8, cr: 128u8, cb: 128u8, a: 0u8 } },
+        PgsPaletteEntry { id: 1u8, color: YCrCbA { y: 235u8, cr: 128u8, cb: 128u8, a: 255u8 } },
+        PgsPaletteEntry { id: 2u8, color: rgba_to_ycrcba(Rgba.new(255u8, 220u8, 40u8, 200u8), .Bt709) },
+    ]
+    w.write_pds(pts0, dts0, 0u8, 0u8, pal_entries)?
+
+    // Object 0: 48x16 with tiny `max_rle_fragment = 9` forcing First + Intermediate* + Last split
+    // right across multi-byte RLE escape codes!
+    let bmp0: [u8; 768] = [0u8; 768]
+    let i: u64 = 0u64
+    while i < 768u64 {
+        let col: u64 = i % 48u64
+        let row: u64 = i / 48u64
+        bmp0[i] = if col < 4u64 || col >= 44u64 {
+            0u8
+        } else if ((row + col) % 5u64) == 0u64 {
+            2u8
+        } else {
+            1u8
+        }
+        i += 1u64
+    }
+    w.write_ods(pts0, dts0, 0u16, 0u8, 48u16, 16u16, bmp0, 9u16)?
+
+    // Object 1: single-segment FirstAndLast ODS
+    let bmp1: [u8; 64] = [2u8; 64]
+    w.write_ods(pts0, dts0, 1u16, 0u8, 16u16, 4u16, bmp1, 65524u16)?
+    w.write_end(pts0, dts0)
+
+    // Display Set 1: Normal clear screen (0 objects, AcquisitionPoint palette update)
+    let pts1: u32 = 360_000u32
+    let empty_objs: [PgsCompositionObject; 0] = []
+    w.write_pcs(
+        pts1,
+        0u32,
+        PgsPcsConfig {
+            video_width: 1920u16,
+            video_height: 1080u16,
+            frame_rate: 0x10u8,
+            composition_number: 1u16,
+            state: .AcquisitionPoint,
+            palette_update: true,
+            palette_id: 0u8,
+        },
+        empty_objs,
+    )?
+    w.write_end(pts1, 0u32)
+
+    let sup: Vec<u8> = w.finish()
+    let data: [u8] = sup.view_of()
+    assert is_pgs_bytes(data)
+
+    // Stream Display Sets via DisplaySetIter
+    let dsi: DisplaySetIter = DisplaySetIter.new(data)
+    let .Some(ds0) = dsi.next()? else { assert false }
+    let .Some(ds1) = dsi.next()? else { assert false }
+    assert dsi.next()? is .None
+
+    assert ds0.pts_90k == pts0
+    assert ds0.dts_90k == dts0
+    assert ds0.pcs_seg.pts_ms() == 1_000u64
+    assert ds0.has_wds
+    assert ds0.pds_count == 1u16
+    assert ds0.ods_count > 2u16 // Object 0 fragmented into multiple ODS segments + Object 1!
+
+    let pcs0: PgsPcs = ds0.pcs(data)?
+    assert pcs0.video_width == 1920u16 && pcs0.video_height == 1080u16
+    assert pcs0.state == .EpochStart
+    assert !pcs0.palette_update
+    assert pcs0.num_objects == 2u8
+    let oit: PgsCompObjectIter = pcs0.objects(data)
+    let .Some(co0) = oit.next()? else { assert false }
+    let .Some(co1) = oit.next()? else { assert false }
+    assert oit.next()? is .None
+    assert co0.cropped && co0.forced && co0.crop_x == 4u16 && co0.crop_width == 40u16
+    assert !co1.cropped && !co1.forced && co1.x == 700u16 && co1.y == 960u16
+
+    let .Some(wds0) = ds0.wds(data)? else { assert false }
+    assert wds0.num_windows == 2u8
+    let wit: PgsWindowIter = wds0.windows(data)
+    let .Some(win0) = wit.next()? else { assert false }
+    let .Some(win1) = wit.next()? else { assert false }
+    assert wit.next()? is .None
+    assert win0.width == 64u16 && win1.height == 8u16
+
+    // Apply PDS palette into 256-entry RGBA table using BT.709
+    let rgba_pal: [Rgba; 256] = [Rgba.transparent(); 256]
+    let applied: u16 = ds0.apply_palette(data, pcs0.palette_id, ColorMatrix.for_video_height(pcs0.video_height), mut rgba_pal)?
+    assert applied == 3u16
+    assert rgba_pal[0u64] == Rgba.new(0u8, 0u8, 0u8, 0u8)
+    assert rgba_pal[1u64] == Rgba.new(255u8, 255u8, 255u8, 255u8)
+    assert rgba_pal[2u64].a == 200u8
+
+    // Decode fragmented Object 0 (indexed AND RGBA32)
+    let dec0: [u8; 768] = [0u8; 768]
+    let (dw0, dh0) = ds0.decode_object_into(data, 0u16, mut dec0)?
+    assert dw0 == 48u16 && dh0 == 16u16
+    let k: u64 = 0u64
+    while k < 768u64 {
+        assert dec0[k] == bmp0[k]
+        k += 1u64
+    }
+
+    let dec0_rgba: [u8; 3072] = [0u8; 3072]
+    let (rw0, rh0) = ds0.decode_object_rgba_into(data, 0u16, rgba_pal, mut dec0_rgba)?
+    assert rw0 == 48u16 && rh0 == 16u16
+    // Pixel 0 is color 0 (transparent), Pixel 4 is color 1 or 2 (opaque/semi-opaque)
+    assert dec0_rgba[3u64] == 0u8
+    let px4_col: Rgba = rgba_pal[bmp0[4u64].to_u64()]
+    assert dec0_rgba[16u64] == px4_col.r && dec0_rgba[19u64] == px4_col.a
+
+    // Decode Object 1
+    let dec1: [u8; 64] = [0u8; 64]
+    let (dw1, dh1) = ds0.decode_object_into(data, 1u16, mut dec1)?
+    assert dw1 == 16u16 && dh1 == 4u16
+    assert dec1[0u64] == 2u8 && dec1[63u64] == 2u8
+
+    // Missing object ID returns PgsObjectNotFound
+    let r_nf: Result<(u16, u16), SubtitleError> = try ds0.decode_object_into(data, 99u16, mut dec1)
+    assert r_nf == .Err(.PgsObjectNotFound { object_id: 99u16 })
+
+    // Display Set 1 checks
+    let pcs1: PgsPcs = ds1.pcs(data)?
+    assert pcs1.state == .AcquisitionPoint
+    assert pcs1.palette_update
+    assert pcs1.num_objects == 0u8
+    assert !ds1.has_wds
+}
+
+// ---------------------------------------------------------------------------
+// 3. PGS Validation & Error Handling
+// ---------------------------------------------------------------------------
+
+test "pgs_error_cases" {
+    // Bad magic
+    let bad_magic: [u8; 13] = [0x51u8, 0x47u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8]
+    let it1: PgsSegmentIter = PgsSegmentIter.new(bad_magic)
+    assert (try it1.next()) == .Err(.InvalidPgsMagic)
+
+    // Unknown segment type `0x99`
+    let bad_type: [u8; 13] = [0x50u8, 0x47u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x99u8, 0u8, 0u8]
+    let it2: PgsSegmentIter = PgsSegmentIter.new(bad_type)
+    assert (try it2.next()) == .Err(.UnknownPgsSegmentType { seg_type: 0x99u8 })
+
+    // Invalid PDS body length (not divisible by 5 after 2-byte header)
+    let bad_pds: [u8; 18] = [
+        0x50u8, 0x47u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x14u8, 0x00u8, 0x05u8,
+        0x00u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8,
+    ]
+    let it3: PgsSegmentIter = PgsSegmentIter.new(bad_pds)
+    let .Some(s3) = it3.next()? else { assert false }
+    assert (try parse_pgs_pds(s3, bad_pds)) == .Err(.InvalidPgsSegment { seg_type: PGS_SEG_PDS })
+
+    // DisplaySet missing END segment -> IncompleteDisplaySet
+    let w: PgsWriter = PgsWriter.new()
+    let empty: [PgsCompositionObject; 0] = []
+    w.write_pcs(0u32, 0u32, PgsPcsConfig {
+        video_width: 1920u16, video_height: 1080u16, frame_rate: 0x10u8,
+        composition_number: 0u16, state: .Normal, palette_update: false, palette_id: 0u8,
+    }, empty)?
+    let truncated_ds: Vec<u8> = w.finish()
+    let dsi: DisplaySetIter = DisplaySetIter.new(truncated_ds.view_of())
+    assert (try dsi.next()) == .Err(.IncompleteDisplaySet)
+}
+
+test "pgs_bt601_sd_vs_bt709_hd_palette_matrix" {
+    // Unclipped chromatic entry (Y=128, Cr=180, Cb=90, A=240) produces distinct exact RGB under BT.601 vs BT.709.
+    let entry: YCrCbA = YCrCbA { y: 128u8, cr: 180u8, cb: 90u8, a: 240u8 }
+    let c601: Rgba = ycrcba_to_rgba(entry, .Bt601)
+    let c709: Rgba = ycrcba_to_rgba(entry, .Bt709)
+    assert c601 == Rgba.new(213u8, 103u8, 54u8, 240u8)
+    assert c709 == Rgba.new(224u8, 111u8, 50u8, 240u8)
+    assert c709.r > c601.r
+    assert c709.g > c601.g
+    assert c709.b < c601.b
+}
+
+test "pgs_pcs_all_states_and_cropped_forced_flag_combinations" {
+    let w: PgsWriter = PgsWriter.new()
+    let objs: [PgsCompositionObject; 4] = [
+        PgsCompositionObject { object_id: 1u16, window_id: 0u8, cropped: false, forced: false, x: 10u16, y: 20u16, crop_x: 0u16, crop_y: 0u16, crop_width: 0u16, crop_height: 0u16 },
+        PgsCompositionObject { object_id: 2u16, window_id: 0u8, cropped: false, forced: true, x: 30u16, y: 40u16, crop_x: 0u16, crop_y: 0u16, crop_width: 0u16, crop_height: 0u16 },
+        PgsCompositionObject { object_id: 3u16, window_id: 0u8, cropped: true, forced: false, x: 50u16, y: 60u16, crop_x: 1u16, crop_y: 2u16, crop_width: 10u16, crop_height: 8u16 },
+        PgsCompositionObject { object_id: 4u16, window_id: 0u8, cropped: true, forced: true, x: 70u16, y: 80u16, crop_x: 3u16, crop_y: 4u16, crop_width: 12u16, crop_height: 6u16 },
+    ]
+    w.write_pcs(180_000u32, 0u32, PgsPcsConfig {
+        video_width: 1920u16, video_height: 1080u16, frame_rate: 0x20u8,
+        composition_number: 42u16, state: .Normal, palette_update: false, palette_id: 3u8,
+    }, objs)?
+    w.write_end(180_000u32, 0u32)
+    let sup: Vec<u8> = w.finish()
+
+    let dsi: DisplaySetIter = DisplaySetIter.new(sup.view_of())
+    let .Some(ds) = dsi.next()? else { assert false }
+    let pcs: PgsPcs = ds.pcs(sup.view_of())?
+    assert pcs.state == .Normal && pcs.composition_number == 42u16 && pcs.palette_id == 3u8
+    let oit: PgsCompObjectIter = pcs.objects(sup.view_of())
+    let .Some(o0) = oit.next()? else { assert false }
+    let .Some(o1) = oit.next()? else { assert false }
+    let .Some(o2) = oit.next()? else { assert false }
+    let .Some(o3) = oit.next()? else { assert false }
+    assert oit.next()? is .None
+    assert !o0.cropped && !o0.forced
+    assert !o1.cropped && o1.forced
+    assert o2.cropped && !o2.forced && o2.crop_width == 10u16
+    assert o3.cropped && o3.forced && o3.crop_x == 3u16 && o3.crop_height == 6u16
+}
+
+test "pgs_ods_single_byte_fragment_split_every_rle_state" {
+    // 140x2 image with long zero run (>63), long color run (>63), short runs, and single pixels,
+    // split with `max_rle_fragment = 1` so EVERY byte of every escape code crosses an ODS segment boundary!
+    let bmp: [u8; 280] = [0u8; 280]
+    // Row 0: 70 zeros + 70 of color 55
+    let i: u64 = 70u64
+    while i < 140u64 { bmp[i] = 55u8; i += 1u64 }
+    // Row 1: 1px(9), 2px(10), 10px(0), 12px(77), 115px(0)
+    bmp[140u64] = 9u8
+    bmp[141u64] = 10u8
+    bmp[142u64] = 10u8
+    let j: u64 = 153u64
+    while j < 165u64 { bmp[j] = 77u8; j += 1u64 }
+
+    let w: PgsWriter = PgsWriter.new()
+    w.write_pcs(90_000u32, 0u32, PgsPcsConfig {
+        video_width: 1920u16, video_height: 1080u16, frame_rate: 0x10u8,
+        composition_number: 0u16, state: .EpochStart, palette_update: false, palette_id: 0u8,
+    }, [PgsCompositionObject {
+        object_id: 5u16, window_id: 0u8, cropped: false, forced: false,
+        x: 0u16, y: 0u16, crop_x: 0u16, crop_y: 0u16, crop_width: 0u16, crop_height: 0u16,
+    }])?
+    w.write_ods(90_000u32, 0u32, 5u16, 1u8, 140u16, 2u16, bmp, 1u16)?
+    w.write_end(90_000u32, 0u32)
+    let sup: Vec<u8> = w.finish()
+
+    let dsi: DisplaySetIter = DisplaySetIter.new(sup.view_of())
+    let .Some(ds) = dsi.next()? else { assert false }
+    assert ds.ods_count > 10u16
+    let out: [u8; 280] = [0xFFu8; 280]
+    let (dw, dh) = ds.decode_object_into(sup.view_of(), 5u16, mut out)?
+    assert dw == 140u16 && dh == 2u16
+    let k: u64 = 0u64
+    while k < 280u64 {
+        assert out[k] == bmp[k]
+        k += 1u64
+    }
+}
+
+test "pgs_rle_buffer_too_small_and_scanline_overflow" {
+    let tiny: [u8; 2] = [0u8; 2]
+    assert (try decode_pgs_rle_into([0x01u8, 0x00u8, 0x00u8], 4u16, 2u16, mut tiny))
+        == .Err(.BufferTooSmall { needed: 8u64, provided: 2u64 })
+
+    let out: [u8; 4] = [0u8; 4]
+    // 5 pixels of color 1 on width 2 -> ScanLineTooLong
+    assert (try decode_pgs_rle_into([0x00u8, 0x85u8, 0x01u8], 2u16, 2u16, mut out))
+        == .Err(.ScanLineTooLong { line: 0u16, x: 5u64, width: 2u64 })
+}
+
+test "pgs_multi_pds_palette_filtering_and_version_override" {
+    let w: PgsWriter = PgsWriter.new()
+    let empty: [PgsCompositionObject; 0] = []
+    w.write_pcs(0u32, 0u32, PgsPcsConfig {
+        video_width: 720u16, video_height: 480u16, frame_rate: 0x40u8,
+        composition_number: 0u16, state: .EpochStart, palette_update: false, palette_id: 0u8,
+    }, empty)?
+    // PDS for palette 0 v0 sets entry 1 to white
+    w.write_pds(0u32, 0u32, 0u8, 0u8, [
+        PgsPaletteEntry { id: 1u8, color: YCrCbA { y: 235u8, cr: 128u8, cb: 128u8, a: 255u8 } },
+    ])?
+    // PDS for palette 1 (should be ignored when applying palette_id 0)
+    w.write_pds(0u32, 0u32, 1u8, 0u8, [
+        PgsPaletteEntry { id: 1u8, color: YCrCbA { y: 16u8, cr: 128u8, cb: 128u8, a: 10u8 } },
+    ])?
+    // PDS for palette 0 v1 adds entry 2
+    w.write_pds(0u32, 0u32, 0u8, 1u8, [
+        PgsPaletteEntry { id: 2u8, color: YCrCbA { y: 16u8, cr: 128u8, cb: 128u8, a: 128u8 } },
+    ])?
+    w.write_end(0u32, 0u32)
+    let sup: Vec<u8> = w.finish()
+
+    let dsi: DisplaySetIter = DisplaySetIter.new(sup.view_of())
+    let .Some(ds) = dsi.next()? else { assert false }
+    assert ds.pds_count == 3u16
+    let table: [Rgba; 256] = [Rgba.transparent(); 256]
+    let applied: u16 = ds.apply_palette(sup.view_of(), 0u8, .Bt601, mut table)?
+    assert applied == 2u16
+    assert table[1u64] == Rgba.new(255u8, 255u8, 255u8, 255u8)
+    assert table[2u64] == Rgba.new(0u8, 0u8, 0u8, 128u8)
+}
