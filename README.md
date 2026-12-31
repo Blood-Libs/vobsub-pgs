@@ -140,6 +140,27 @@ loop {
 - `CHG_COLCON` (`0x07`) per-region mid-frame palette/contrast overrides are validated and skipped cleanly during `DCSQ` parsing rather than applied per-scanline during RGBA rendering.
 - Text subtitle formats (WebVTT / SRT / ASS) are out of scope (bitmap subtitle codecs only).
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `vobsub` 0.2.3 using identical fixtures, identical FNV-1a 64-bit output checksums (`1973270204901603303`), ABBA interleaving, and `5×` liveness gates. Full harness and all 196 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 196-vobsub-pgs Benchmark Workload (DVD VobSub `.sub` MPEG-2 PS / DVD SPU 2-bit RLE Codec)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 2.240 ms/call | 3.055 ms/call | **Blood 1.36× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1880 KiB | 2408 KiB | -22% |
+| **Native ELF binary** (stripped release) | 161.3 KiB | 526.0 KiB | -69% |
+| **Release build time** (cold) | 2.3s | 10.7s | 4.7× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 2.481 ms/call | 3.311 ms/call | **Blood 1.33× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 25.6 KiB / **10.6 KiB** | 81.5 KiB / 32.3 KiB | -67% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 11.6 KiB / **5.9 KiB** | 73.7 KiB / 31.3 KiB | -81% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0` (1.17s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.36× faster natively** (`2.240 ms` vs `3.055 ms`) and **Blood is 1.33× faster in WASM32** (-81% `Oz` gz), with `0 unsafe`, `caps: []`, -69% native ELF, and -22% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the MIT License (`LICENSE`). See `NOTICE.md` for upstream attributions and specifications.
