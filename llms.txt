@@ -1,0 +1,28 @@
+# vobsub-pgs (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc DVD VobSub (.idx/.sub MPEG-2 PS SPU 2-bit RLE, DCSQ) & Blu-ray PGS (.sup PDS/ODS/PCS/WDS/END 8-bit RLE) bitmap subtitle codecs & writers
+
+- Version: v0.1.0
+- Package name: vobsub_pgs
+- Install: `blood pkg add github:Blood-Libs/vobsub-pgs@v0.1.0 --name vobsub_pgs`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/vobsub-pgs
+- Docs: https://blood-libs.github.io/vobsub-pgs/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 2.240 ms vs Rust 3.055 ms (1.36x Rust/Blood)
+- WASM32: Blood 2.481 ms vs Rust 3.311 ms
+- Native ELF: Blood 161.3 KiB vs Rust 526.0 KiB (-69%)
+- Peak RSS: Blood 1880 KiB vs Rust 2408 KiB (-22%)
+
+## Modules (7 source files, 6339 LOC, 45 pub fn)
+- `error.blood` (433 LOC, 14 pub fn, 7 pub types)
+- `idx.blood` (1220 LOC, 8 pub fn, 11 pub types)
+- `mpeg_ps.blood` (507 LOC, 5 pub fn, 9 pub types)
+- `pgs.blood` (1469 LOC, 8 pub fn, 36 pub types)
+- `rle.blood` (471 LOC, 7 pub fn, 0 pub types)
+- `spu.blood` (523 LOC, 2 pub fn, 14 pub types)
+- `vobsub_writer.blood` (220 LOC, 1 pub fn, 3 pub types)
